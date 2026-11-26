@@ -104,6 +104,9 @@ func (c *CLI) prepareRequest(
 		}
 		rawURL = rewritten
 	}
+	if err := c.aclEnforce(apiName, method, nil); err != nil {
+		return nil, err
+	}
 	opts, err = c.resolveTLSSigner(opts)
 	if err != nil {
 		return nil, err

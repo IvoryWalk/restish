@@ -1,0 +1,263 @@
+package config
+
+import (
+	"fmt"
+	"net/url"
+	"strings"
+	"time"
+)
+
+// ACLConfig configures per-user API/operation visibility and request
+// enforcement. When Enabled is false or Request.URL is empty, Restish behaves
+// exactly as it did before this feature existed: no RPC, no filtering.
+type ACLConfig struct {
+	// Enabled turns the ACL feature on. Default false.
+	Enabled bool `json:"enabled,omitempty"`
+
+	// Identity declares the user identity as an environment-variable template,
+	// for example "${UCID}". It is resolved once and made available to request
+	// templates through the reserved "${identity}" placeholder.
+	Identity string `json:"identity,omitempty"`
+
+	// IdentityRequired, when true, fails closed when the identity resolves to
+	// an empty value. When false (default), an empty identity degrades to the
+	// anonymous visibility mode.
+	IdentityRequired bool `json:"identity_required,omitempty"`
+
+	// MissingEnv controls what happens when an environment variable referenced
+	// by a request template is unset: "empty" (default) substitutes an empty
+	// string, "fail" returns a configuration error.
+	MissingEnv string `json:"missing_env,omitempty"`
+
+	// OmitEmpty, when true (default), omits request header/query/body fields
+	// whose resolved value is empty.
+	OmitEmpty *bool `json:"omit_empty,omitempty"`
+
+	// Request describes the ACL visibility RPC.
+	Request ACLRequestConfig `json:"request,omitempty"`
+
+	// Cache controls ACL result caching.
+	Cache ACLCacheConfig `json:"cache,omitempty"`
+
+	// Visibility controls what happens to the visible command surface when the
+	// ACL result is unavailable.
+	Visibility ACLVisibilityConfig `json:"visibility,omitempty"`
+
+	// Enforcement controls whether outbound requests are gated by the ACL.
+	Enforcement ACLEnforcementConfig `json:"enforcement,omitempty"`
+
+	// Management controls management-command authorization.
+	Management ACLManagementConfig `json:"management,omitempty"`
+}
+
+// ACLRequestConfig describes the HTTP request used to fetch a user's visibility.
+type ACLRequestConfig struct {
+	Method      string            `json:"method,omitempty"`
+	URL         string            `json:"url,omitempty"`
+	ContentType string            `json:"content_type,omitempty"`
+	Headers     map[string]string `json:"headers,omitempty"`
+	Query       map[string]string `json:"query,omitempty"`
+	Body        map[string]any    `json:"body,omitempty"`
+	Timeout     string            `json:"timeout,omitempty"`
+}
+
+// ACLCacheConfig controls ACL result caching, keyed by the resolved identity.
+type ACLCacheConfig struct {
+	TTL                   string `json:"ttl,omitempty"`
+	NegativeTTL           string `json:"negative_ttl,omitempty"`
+	MaxStale              string `json:"max_stale,omitempty"`
+	EnforcementMaxStale   string `json:"enforcement_max_stale,omitempty"`
+	KeyPrefix             string `json:"key_prefix,omitempty"`
+	KeySuffix             string `json:"key_suffix,omitempty"`
+	IncludeRawIdentityKey bool   `json:"include_raw_identity_in_filename,omitempty"`
+	Dir                   string `json:"dir,omitempty"`
+}
+
+// ACLVisibilityConfig controls the command surface when the ACL is unavailable.
+type ACLVisibilityConfig struct {
+	FailMode      string `json:"fail_mode,omitempty"`
+	AnonymousMode string `json:"anonymous_mode,omitempty"`
+}
+
+// ACLEnforcementConfig controls outbound-request gating.
+type ACLEnforcementConfig struct {
+	// Enabled turns on outbound-request gating. Defaults to true when the ACL
+	// feature itself is enabled. Set false to keep visibility filtering but
+	// disable request enforcement.
+	Enabled       *bool  `json:"enabled,omitempty"`
+	FailMode      string `json:"fail_mode,omitempty"`
+	WriteFailMode string `json:"write_fail_mode,omitempty"`
+	UnmatchedURLs string `json:"unmatched_urls,omitempty"`
+}
+
+// ACLEnforcementEnabled reports whether enforcement is active. It defaults to
+// true when unset.
+func (c ACLConfig) ACLEnforcementEnabled() bool {
+	return boolDefault(c.Enforcement.Enabled, true)
+}
+
+// ACLManagementConfig controls management-command authorization.
+type ACLManagementConfig struct {
+	DenyByDefault     *bool    `json:"deny_by_default,omitempty"`
+	BootstrapConnect  *bool    `json:"bootstrap_connect,omitempty"`
+	Allow             []string `json:"allow,omitempty"`
+	RequireCapability string   `json:"require_capability,omitempty"`
+}
+
+const (
+	aclFailOpen   = "open"
+	aclFailClosed = "closed"
+	aclAllow      = "allow"
+	aclDeny       = "deny"
+	aclEmpty      = "empty"
+	aclFail       = "fail"
+)
+
+// ACLOmitEmpty reports whether empty template values should be omitted from the
+// outgoing request. The default is true.
+func (c ACLConfig) ACLOmitEmpty() bool {
+	return boolDefault(c.OmitEmpty, true)
+}
+
+// ACLDenyManagementByDefault reports the default management-command policy.
+func (c ACLConfig) ACLDenyManagementByDefault() bool {
+	return boolDefault(c.Management.DenyByDefault, true)
+}
+
+// ACLBootstrapConnect reports whether api connect is allowed while zero APIs
+// are registered.
+func (c ACLConfig) ACLBootstrapConnect() bool {
+	return boolDefault(c.Management.BootstrapConnect, true)
+}
+
+func boolDefault(p *bool, def bool) bool {
+	if p == nil {
+		return def
+	}
+	return *p
+}
+
+// ValidateACL validates the acl config block. It returns nil when the feature
+// is disabled or unconfigured.
+func ValidateACL(acl *ACLConfig) error {
+	if acl == nil || !acl.Enabled {
+		return nil
+	}
+	if acl.Identity != "" && strings.Contains(acl.Identity, "${identity}") {
+		return fmt.Errorf("acl.identity must not reference the reserved ${identity} placeholder")
+	}
+	if acl.MissingEnv != "" && acl.MissingEnv != aclEmpty && acl.MissingEnv != aclFail {
+		return fmt.Errorf("acl.missing_env must be %q or %q", aclEmpty, aclFail)
+	}
+	if err := validateACLMode("acl.visibility.fail_mode", acl.Visibility.FailMode, true); err != nil {
+		return err
+	}
+	if err := validateACLMode("acl.visibility.anonymous_mode", acl.Visibility.AnonymousMode, true); err != nil {
+		return err
+	}
+	if err := validateACLMode("acl.enforcement.fail_mode", acl.Enforcement.FailMode, true); err != nil {
+		return err
+	}
+	if err := validateACLMode("acl.enforcement.write_fail_mode", acl.Enforcement.WriteFailMode, true); err != nil {
+		return err
+	}
+	if acl.Enforcement.UnmatchedURLs != "" && acl.Enforcement.UnmatchedURLs != aclAllow && acl.Enforcement.UnmatchedURLs != aclDeny {
+		return fmt.Errorf("acl.enforcement.unmatched_urls must be %q or %q", aclAllow, aclDeny)
+	}
+	if err := validateACLDuration("acl.request.timeout", acl.Request.Timeout); err != nil {
+		return err
+	}
+	for _, d := range []struct {
+		name string
+		raw  string
+	}{
+		{"acl.cache.ttl", acl.Cache.TTL},
+		{"acl.cache.negative_ttl", acl.Cache.NegativeTTL},
+		{"acl.cache.max_stale", acl.Cache.MaxStale},
+		{"acl.cache.enforcement_max_stale", acl.Cache.EnforcementMaxStale},
+	} {
+		if err := validateACLDuration(d.name, d.raw); err != nil {
+			return err
+		}
+	}
+	if acl.Request.URL == "" {
+		// Feature enabled but no endpoint: behave as if disabled. Not an error.
+		return nil
+	}
+	u, err := url.Parse(acl.Request.URL)
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("acl.request.url must be an absolute URL with a host")
+	}
+	method := strings.ToUpper(strings.TrimSpace(acl.Request.Method))
+	if method == "" {
+		method = defaultACLMethod(acl.Request)
+	}
+	switch method {
+	case "GET", "POST", "PUT", "PATCH":
+	default:
+		return fmt.Errorf("acl.request.method %q is not supported", method)
+	}
+	if method == "GET" && len(acl.Request.Body) > 0 {
+		return fmt.Errorf("acl.request.body is not allowed with method GET")
+	}
+	return nil
+}
+
+func defaultACLMethod(req ACLRequestConfig) string {
+	if len(req.Body) > 0 {
+		return "POST"
+	}
+	return "GET"
+}
+
+func validateACLMode(name, value string, allowEmpty bool) error {
+	if value == "" && allowEmpty {
+		return nil
+	}
+	if value != aclFailOpen && value != aclFailClosed {
+		return fmt.Errorf("%s must be %q or %q", name, aclFailOpen, aclFailClosed)
+	}
+	return nil
+}
+
+func validateACLDuration(name, raw string) error {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	if _, err := parseACLDuration(raw); err != nil {
+		return fmt.Errorf("%s: %w", name, err)
+	}
+	return nil
+}
+
+// parseACLDuration parses a duration string such as "30s", "5m", "2h" or
+// "1h30m". Bare integers are rejected to avoid second/millisecond ambiguity.
+func parseACLDuration(raw string) (time.Duration, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, fmt.Errorf("must not be empty")
+	}
+	if allDigits(s) {
+		return 0, fmt.Errorf("must include a unit (e.g. \"30s\", \"5m\", \"2h\"); bare integers are ambiguous")
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return 0, fmt.Errorf("invalid duration %q", raw)
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("must be greater than 0")
+	}
+	return d, nil
+}
+
+func allDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}

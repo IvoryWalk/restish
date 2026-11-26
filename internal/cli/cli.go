@@ -21,6 +21,7 @@ import (
 
 	"github.com/rest-sh/restish/v2/auth"
 	"github.com/rest-sh/restish/v2/config"
+	"github.com/rest-sh/restish/v2/internal/acl"
 	internalconfig "github.com/rest-sh/restish/v2/internal/config"
 	"github.com/rest-sh/restish/v2/internal/content"
 	"github.com/rest-sh/restish/v2/internal/hypermedia"
@@ -131,6 +132,15 @@ type CLI struct {
 	commandSurface          CommandSurface
 	runCtx                  context.Context
 	projectConfig           *projectConfigState
+
+	aclLoader              *acl.Loader
+	aclVis                 *acl.Visibility
+	aclStale               bool
+	aclErr                 error
+	aclIdentity            string
+	aclFetchedAt           time.Time
+	aclEnforcementMaxStale time.Duration
+	aclDenyAll             bool
 }
 
 // New returns a CLI wired to the real OS stdin/stdout/stderr.
@@ -636,6 +646,10 @@ func (c *CLI) Run(args []string) error {
 		}
 	}
 
+	// Resolve per-user visibility before building the command tree. Fail-open
+	// so an unavailable ACL never prevents the CLI from starting.
+	c.initACL(ctx)
+
 	// Discover hook plugins at startup; warn about broken plugins so users
 	// know their plugin is not active rather than silently ignoring it.
 	c.plugins = internalplugin.Discover(c.pluginDir(), func(path string, err error) {
@@ -681,6 +695,9 @@ func (c *CLI) Run(args []string) error {
 	startupProfile := argScan.ProfileName
 	var promotedAPICmd *cobra.Command
 	for _, apiName := range c.generatedAPINamesForScan(argScan, cfg) {
+		if !c.aclAllowsAPI(apiName) {
+			continue
+		}
 		apiCfg := cfg.APIs[apiName]
 		opOpts := spec.OperationOptions{
 			BaseURL:         effectiveProfileBaseURL(apiCfg, startupProfile),
@@ -753,6 +770,9 @@ func (c *CLI) executeRoot(ctx context.Context, root *cobra.Command, args []strin
 			return err
 		}
 		root.SetArgs(args[1:])
+	}
+	if err := c.aclCheckManagement(root, args[1:]); err != nil {
+		return err
 	}
 	root.SetOut(c.Stdout)
 	root.SetErr(c.Stderr)
@@ -959,6 +979,9 @@ func (c *CLI) refreshStaleGeneratedMetadataForCommand(ctx context.Context, scan 
 	if apiCfg == nil {
 		return
 	}
+	if !c.aclAllowsAPI(scan.FirstCommand) {
+		return
+	}
 	opts := spec.OperationOptions{
 		BaseURL:         effectiveProfileBaseURL(apiCfg, scan.ProfileName),
 		OperationBase:   effectiveOperationBase(apiCfg, scan.ProfileName),
@@ -1080,6 +1103,9 @@ func (c *CLI) addAPIShortNameCommands(root *cobra.Command, cfg *config.Config) {
 	sort.Strings(names)
 
 	for _, apiName := range names {
+		if !c.aclAllowsAPI(apiName) {
+			continue
+		}
 		apiCfg := cfg.APIs[apiName]
 		if apiCfg == nil || c.isPromotedAPI(apiName) || isBuiltinCommandName(apiName) || rootHasCommand(root, apiName) {
 			continue
@@ -1182,7 +1208,7 @@ func commandPathExists(cmd *cobra.Command, args []string) bool {
 // is one of these, the fast-path skips API-name detection and loads all
 // configured APIs.
 var builtinCommands = map[string]bool{
-	"api": true, "cache": true, "cert": true, "completion": true, "config": true,
+	"acl": true, "api": true, "cache": true, "cert": true, "completion": true, "config": true,
 	"delete": true, "doctor": true, "edit": true, "get": true, "head": true,
 	"help": true, "links": true, "options": true, "patch": true, "plugin": true,
 	"post": true, "put": true, "shell": true, "version": true,

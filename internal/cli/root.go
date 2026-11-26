@@ -92,6 +92,7 @@ func (c *CLI) newRootCmd() *cobra.Command {
 	c.addVersionCommand(root)
 	c.addDoctorCommand(root)
 	c.addPluginCommand(root)
+	c.addACLCommand(root)
 	c.addCommandPlugins(root)
 	c.setupMarkdownHelp(root)
 	return root

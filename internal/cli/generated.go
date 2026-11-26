@@ -67,6 +67,7 @@ func (c *CLI) buildAPICommandFromOperationSet(apiName string, apiCfg *config.API
 	if ops == nil {
 		return nil
 	}
+	ops = c.filterACLOperations(apiName, ops)
 	for _, warning := range set.Warnings {
 		c.generatedWarnf("API %q: %s", apiName, warning)
 	}
@@ -491,6 +492,9 @@ func (c *CLI) buildOperationCommand(apiName, examplePrefix string, op spec.Opera
 			}
 			acceptOverride := c.generatedOperationAcceptHeader(op.ResponseMediaTypes, op.ResponseMediaType)
 			rawBinaryBody := op.Help.Request != nil && op.Help.Request.RawBinary
+			if err := c.enforceACLOperation(apiName, op); err != nil {
+				return err
+			}
 			return c.runGeneratedOp(cmd, apiName, op.Path, op.OperationServer, op.Method, op.RequestMediaType, acceptOverride, op.RequestMultipartContentTypes, op.Help, op.BodyRequired, rawBinaryBody, op.NoAuth, op.OptionalAuth, op.CredentialAlternatives, required, optional, args)
 		},
 	}

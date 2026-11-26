@@ -40,6 +40,9 @@ type Config struct {
 	// ThemeSource records the source URL last used by `config theme set`.
 	ThemeSource string `json:"theme_source,omitempty"`
 
+	// ACL configures per-user API/operation visibility and request enforcement.
+	ACL ACLConfig `json:"acl,omitempty"`
+
 	// Plugins holds per-plugin configuration keyed by plugin name (without the
 	// "restish-" prefix). Each value is stored as raw JSON so that restish
 	// itself does not need to know the shape of each plugin's config.
@@ -447,6 +450,9 @@ func Validate(cfg *Config) error {
 				}
 			}
 		}
+	}
+	if err := ValidateACL(&cfg.ACL); err != nil {
+		return err
 	}
 	return nil
 }
