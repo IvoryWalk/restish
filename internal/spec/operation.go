@@ -145,6 +145,10 @@ type Operation struct {
 	CredentialAlternatives []CredentialAlternative
 	// MCPIgnore is true when x-mcp-ignore is set.
 	MCPIgnore bool
+	// Perm is the permission-point marker from the x-perm OpenAPI extension,
+	// used by the ACL layer to gate command visibility and execution. An empty
+	// value means the operation carries no permission point.
+	Perm string
 	// RequestMediaType is the deterministic preferred content type from
 	// requestBody.content, if the operation accepts a body.
 	RequestMediaType string
@@ -319,6 +323,7 @@ func extractOperation(method, path string, pathParams []*v3.Parameter, op *v3.Op
 		BodyRequired:       op.RequestBody != nil && op.RequestBody.Required != nil && *op.RequestBody.Required,
 		NoAuth:             effectiveSecurity != nil && len(effectiveSecurity) == 0,
 		MCPIgnore:          OpExtBool(op, "x-mcp-ignore"),
+		Perm:               OpExtString(op, "x-perm"),
 		RequestMediaType:   preferredRequestMediaType(op),
 		ResponseMediaType:  preferredOperationResponseMediaType(op),
 		ResponseMediaTypes: operationResponseMediaTypes(op),

@@ -75,6 +75,33 @@ func TestValidateACLBadFailMode(t *testing.T) {
 	}
 }
 
+func TestValidateACLPolicyEndpoint(t *testing.T) {
+	ok := ACLConfig{
+		Enabled: true,
+		Request: ACLRequestConfig{URL: "https://policy.example.com/roles"},
+		Policy:  ACLRequestConfig{URL: "https://policy.example.com/policy"},
+	}
+	if err := ValidateACL(&ok); err != nil {
+		t.Fatalf("valid endpoints should pass: %v", err)
+	}
+	bad := ok
+	bad.Policy.URL = "not-a-url"
+	if err := ValidateACL(&bad); err == nil {
+		t.Fatal("non-absolute policy URL should be rejected")
+	}
+	bad = ok
+	bad.Policy.Body = map[string]any{"x": "y"}
+	bad.Policy.Method = "GET"
+	if err := ValidateACL(&bad); err == nil {
+		t.Fatal("policy body with GET should be rejected")
+	}
+	bad = ok
+	bad.Cache.PolicyTTL = "5"
+	if err := ValidateACL(&bad); err == nil {
+		t.Fatal("bare-integer policy_ttl should be rejected")
+	}
+}
+
 func TestACLDefaults(t *testing.T) {
 	c := ACLConfig{}
 	if !c.ACLOmitEmpty() {

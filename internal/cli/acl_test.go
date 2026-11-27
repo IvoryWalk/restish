@@ -10,17 +10,25 @@ import (
 	"github.com/spf13/cobra"
 )
 
-func aclTestCLI(aclCfg config.ACLConfig) *CLI {
-	return &CLI{
-		cfg: &config.Config{ACL: aclCfg},
+func enabledACLCfg() config.ACLConfig {
+	return config.ACLConfig{
+		Enabled: true,
+		Request: config.ACLRequestConfig{URL: "https://policy.example.com/roles"},
+		Policy:  config.ACLRequestConfig{URL: "https://policy.example.com/policy"},
 	}
 }
 
-func enabledACL(ops map[string]map[string]bool, caps acl.Capabilities) config.ACLConfig {
-	return config.ACLConfig{
-		Enabled: true,
-		Request: config.ACLRequestConfig{URL: "https://policy.example.com/visibility"},
-	}
+func aclTestCLI(aclCfg config.ACLConfig) *CLI {
+	return &CLI{cfg: &config.Config{ACL: aclCfg}}
+}
+
+func traderResolution() *acl.Resolution {
+	return acl.BuildResolution(
+		&acl.Subject{Roles: []string{"trader"}},
+		&acl.Policy{RolePerms: map[string]map[string]bool{
+			"trader": {"trade-cost:order:read": true},
+		}},
+	)
 }
 
 func TestIsWriteMethod(t *testing.T) {
@@ -43,7 +51,7 @@ func TestACLDisabledIsNoop(t *testing.T) {
 	if c.aclEnabled() {
 		t.Fatal("should be disabled")
 	}
-	if !c.aclAllowsAPI("anything") {
+	if !c.aclAllowsPerm("anything") {
 		t.Fatal("disabled ACL should allow everything")
 	}
 	if err := c.aclEnforce("svc", "POST", nil); err != nil {
@@ -51,36 +59,67 @@ func TestACLDisabledIsNoop(t *testing.T) {
 	}
 }
 
-func TestACLAllowsAPIFailOpen(t *testing.T) {
-	c := aclTestCLI(enabledACL(nil, acl.Capabilities{}))
-	c.aclErr = acl.ErrUnavailable
-	if !c.aclAllowsAPI("hidden") {
-		t.Fatal("error state should fail open for visibility")
+func TestACLEnabledRequiresBothEndpoints(t *testing.T) {
+	c := aclTestCLI(config.ACLConfig{Enabled: true, Request: config.ACLRequestConfig{URL: "https://x/roles"}})
+	if c.aclEnabled() {
+		t.Fatal("missing policy endpoint should disable the feature")
 	}
 }
 
-func TestACLAllowsAPIAndOperation(t *testing.T) {
-	c := aclTestCLI(enabledACL(nil, acl.Capabilities{}))
-	c.aclVis = &acl.Visibility{
-		APIs:       map[string]bool{"trade-cost": true},
-		Operations: map[string]map[string]bool{"trade-cost": {"getOrder": true}},
+func TestACLAllowsPermDenyByDefault(t *testing.T) {
+	c := aclTestCLI(enabledACLCfg())
+	c.aclRes = traderResolution()
+	if c.aclAllowsPerm("") {
+		t.Fatal("empty perm must be denied (deny-by-default)")
 	}
-	if !c.aclAllowsAPI("trade-cost") {
-		t.Fatal("trade-cost should be visible")
+	if !c.aclAllowsPerm("trade-cost:order:read") {
+		t.Fatal("granted perm should be allowed")
 	}
-	if c.aclAllowsAPI("warehouse") {
-		t.Fatal("warehouse should be hidden")
+	if c.aclAllowsPerm("trade-cost:order:write") {
+		t.Fatal("ungranted perm should be denied")
 	}
-	if !c.aclAllowsOperation("trade-cost", "getOrder") {
-		t.Fatal("getOrder should be visible")
+}
+
+func TestACLAllowsPermFailOpen(t *testing.T) {
+	c := aclTestCLI(enabledACLCfg())
+	c.aclErr = acl.ErrUnavailable
+	if !c.aclAllowsPerm("trade-cost:order:read") {
+		t.Fatal("marked perm should fail open on error")
 	}
-	if c.aclAllowsOperation("trade-cost", "deleteOrder") {
-		t.Fatal("deleteOrder should be hidden")
+	if c.aclAllowsPerm("") {
+		t.Fatal("empty perm must stay denied even on fail-open")
+	}
+}
+
+func TestFilterACLOperations(t *testing.T) {
+	ops := []spec.Operation{
+		{ID: "getOrder", Perm: "trade-cost:order:read"},
+		{ID: "deleteOrder", Perm: "trade-cost:order:write"},
+		{ID: "unmarked", Perm: ""},
+	}
+	c := aclTestCLI(enabledACLCfg())
+	c.aclRes = traderResolution()
+	got := c.filterACLOperations(ops)
+	if len(got) != 1 || got[0].ID != "getOrder" {
+		t.Fatalf("filtered = %+v, want only getOrder", got)
+	}
+}
+
+func TestFilterACLOperationsFailOpenKeepsMarked(t *testing.T) {
+	ops := []spec.Operation{
+		{ID: "getOrder", Perm: "trade-cost:order:read"},
+		{ID: "unmarked", Perm: ""},
+	}
+	c := aclTestCLI(enabledACLCfg())
+	c.aclErr = acl.ErrUnavailable
+	got := c.filterACLOperations(ops)
+	if len(got) != 1 || got[0].ID != "getOrder" {
+		t.Fatalf("fail-open should keep marked ops but drop unmarked: %+v", got)
 	}
 }
 
 func TestACLEnforceReadWriteFailSemantics(t *testing.T) {
-	c := aclTestCLI(enabledACL(nil, acl.Capabilities{}))
+	c := aclTestCLI(enabledACLCfg())
 	c.aclErr = acl.ErrUnavailable
 	if err := c.aclEnforce("svc", "GET", nil); err != nil {
 		t.Fatalf("read should fail open: %v", err)
@@ -90,56 +129,44 @@ func TestACLEnforceReadWriteFailSemantics(t *testing.T) {
 	}
 }
 
-func TestACLEnforceDeniesHiddenAPI(t *testing.T) {
-	c := aclTestCLI(enabledACL(nil, acl.Capabilities{}))
-	c.aclVis = &acl.Visibility{APIs: map[string]bool{"trade-cost": true}}
-	if err := c.aclEnforce("warehouse", "GET", nil); err == nil {
-		t.Fatal("hidden API should be denied")
+func TestACLEnforceOperationGranularity(t *testing.T) {
+	c := aclTestCLI(enabledACLCfg())
+	c.aclRes = traderResolution()
+	denied := spec.Operation{ID: "deleteOrder", Perm: "trade-cost:order:write", Method: "DELETE"}
+	if err := c.aclEnforce("trade-cost", "DELETE", &denied); err == nil {
+		t.Fatal("denied perm should be rejected")
 	}
-	if err := c.aclEnforce("trade-cost", "GET", nil); err != nil {
-		t.Fatalf("visible API should be allowed: %v", err)
+	allowed := spec.Operation{ID: "getOrder", Perm: "trade-cost:order:read", Method: "GET"}
+	if err := c.aclEnforce("trade-cost", "GET", &allowed); err != nil {
+		t.Fatalf("allowed perm should pass: %v", err)
+	}
+	unmarked := spec.Operation{ID: "unmarked", Perm: "", Method: "GET"}
+	if err := c.aclEnforce("trade-cost", "GET", &unmarked); err == nil {
+		t.Fatal("unmarked operation must be denied (deny-by-default)")
 	}
 }
 
 func TestACLEnforceStaleWriteWindow(t *testing.T) {
-	c := aclTestCLI(enabledACL(nil, acl.Capabilities{}))
-	c.aclVis = &acl.Visibility{APIs: map[string]bool{"trade-cost": true}}
+	c := aclTestCLI(enabledACLCfg())
+	c.aclRes = traderResolution()
 	c.aclStale = true
 	c.aclFetchedAt = time.Now().Add(-time.Hour)
 	c.aclEnforcementMaxStale = 30 * time.Second
-	if err := c.aclEnforce("trade-cost", "POST", nil); err == nil {
-		t.Fatal("stale write beyond enforcement window should be denied")
-	}
-	if err := c.aclEnforce("trade-cost", "GET", nil); err != nil {
+	allowed := spec.Operation{ID: "getOrder", Perm: "trade-cost:order:read", Method: "GET"}
+	if err := c.aclEnforce("trade-cost", "GET", &allowed); err != nil {
 		t.Fatalf("stale read should still be allowed: %v", err)
 	}
-}
-
-func TestACLEnforceOperationGranularity(t *testing.T) {
-	c := aclTestCLI(enabledACL(nil, acl.Capabilities{}))
-	c.aclVis = &acl.Visibility{
-		APIs:       map[string]bool{"trade-cost": true},
-		Operations: map[string]map[string]bool{"trade-cost": {"getOrder": true}},
-	}
-	denied := spec.Operation{ID: "deleteOrder", Method: "DELETE", Path: "/orders/{id}"}
-	if err := c.aclEnforce("trade-cost", "DELETE", &denied); err == nil {
-		t.Fatal("denied operation should be rejected")
-	}
-	allowed := spec.Operation{ID: "getOrder", Method: "GET", Path: "/orders/{id}"}
-	if err := c.aclEnforce("trade-cost", "GET", &allowed); err != nil {
-		t.Fatalf("allowed operation should pass: %v", err)
+	write := spec.Operation{ID: "createOrder", Perm: "trade-cost:order:write", Method: "POST"}
+	if err := c.aclEnforce("trade-cost", "POST", &write); err == nil {
+		t.Fatal("stale write beyond enforcement window should be denied")
 	}
 }
 
 func TestACLEnforceUnmatchedURL(t *testing.T) {
-	c := aclTestCLI(config.ACLConfig{
-		Enabled: true,
-		Request: config.ACLRequestConfig{URL: "https://policy.example.com/visibility"},
-		Enforcement: config.ACLEnforcementConfig{
-			UnmatchedURLs: acl.UnmatchedURLsDeny,
-		},
-	})
-	c.aclVis = &acl.Visibility{APIs: map[string]bool{"trade-cost": true}}
+	cfg := enabledACLCfg()
+	cfg.Enforcement.UnmatchedURLs = acl.UnmatchedURLsDeny
+	c := aclTestCLI(cfg)
+	c.aclRes = traderResolution()
 	if err := c.aclEnforce("", "GET", nil); err == nil {
 		t.Fatal("unmatched URL should be denied when configured to deny")
 	}
@@ -151,15 +178,13 @@ func TestResolveACLCommandPath(t *testing.T) {
 	remove := &cobra.Command{Use: "remove"}
 	api.AddCommand(remove)
 	root.AddCommand(api)
-	got := resolveACLCommandPath(root, []string{"api", "remove", "svc"})
-	if got != "api remove" {
+	if got := resolveACLCommandPath(root, []string{"api", "remove", "svc"}); got != "api remove" {
 		t.Fatalf("got %q", got)
 	}
 }
 
 func TestACLIsBootstrapConnect(t *testing.T) {
-	c := aclTestCLI(enabledACL(nil, acl.Capabilities{}))
-	// zero APIs -> allowed
+	c := aclTestCLI(enabledACLCfg())
 	if !c.aclIsBootstrapConnect("api connect") {
 		t.Fatal("zero-API bootstrap connect should be allowed")
 	}

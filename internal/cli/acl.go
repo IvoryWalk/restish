@@ -7,24 +7,30 @@ import (
 	"strings"
 	"time"
 
+	"github.com/rest-sh/restish/v2/config"
 	"github.com/rest-sh/restish/v2/internal/acl"
 	"github.com/rest-sh/restish/v2/internal/spec"
 	"github.com/spf13/cobra"
 )
 
-// ACL state is populated once per invocation in initACL. It is intentionally a
-// separate view from c.cfg so that profile/auth/URL matching keeps the full
-// registered API set while only the visible command surface is filtered.
+// ACL state is populated once per invocation in initACL. It is a separate view
+// from c.cfg so profile/auth/URL matching keeps the full registered API set
+// while only the visible command surface is filtered. The model is role→perm:
+// the subject's roles (from the roles RPC) are joined with the shared policy
+// catalog (role→perms) to produce the granted permission-point set.
 
-// aclEnabled reports whether the feature is active for this invocation.
+// aclEnabled reports whether the feature is active: enabled and both the roles
+// and policy endpoints are configured.
 func (c *CLI) aclEnabled() bool {
-	return c.cfg != nil && c.cfg.ACL.Enabled && strings.TrimSpace(c.cfg.ACL.Request.URL) != ""
+	return c.cfg != nil && c.cfg.ACL.Enabled &&
+		strings.TrimSpace(c.cfg.ACL.Request.URL) != "" &&
+		strings.TrimSpace(c.cfg.ACL.Policy.URL) != ""
 }
 
-// initACL resolves the identity and loads the visibility result (fail-open).
+// initACL resolves the identity and loads the joined resolution (fail-open).
 func (c *CLI) initACL(ctx context.Context) {
 	c.aclLoader = nil
-	c.aclVis = nil
+	c.aclRes = nil
 	c.aclStale = false
 	c.aclErr = nil
 	c.aclFetchedAt = time.Time{}
@@ -61,11 +67,11 @@ func (c *CLI) initACL(ctx context.Context) {
 	c.aclIdentity = identity
 
 	res := loader.Load(ctx, identity)
-	c.aclVis = res.V
+	c.aclRes = res.Res
 	c.aclStale = res.Stale
 	c.aclErr = res.Err
-	if res.V != nil {
-		c.aclFetchedAt = res.V.FetchedAt
+	if res.Res != nil && res.Res.Subject != nil {
+		c.aclFetchedAt = res.Res.Subject.FetchedAt
 	}
 }
 
@@ -75,43 +81,71 @@ func (c *CLI) aclVisibilityFailOpen() bool {
 	return c.cfg.ACL.Visibility.FailMode != acl.FailClosed
 }
 
-// aclAllowsAPI reports whether the API is visible. Fail-open by default.
-func (c *CLI) aclAllowsAPI(name string) bool {
+// aclAllowsPerm reports whether the subject is granted a permission point.
+// An empty perm is never granted (deny-by-default for unmarked operations).
+func (c *CLI) aclAllowsPerm(perm string) bool {
+	if !c.aclEnabled() {
+		return true
+	}
+	if perm == "" {
+		return false
+	}
+	if c.aclDenyAll {
+		return false
+	}
+	if c.aclErr != nil || c.aclRes == nil {
+		return c.aclVisibilityFailOpen()
+	}
+	return c.aclRes.AllowsPerm(perm)
+}
+
+// aclAllowsAPI reports whether the API has at least one command whose perm is
+// granted. Fail-open by default; an API with no spec/operation is hidden.
+func (c *CLI) aclAllowsAPI(apiName string, apiCfg *config.APIConfig) bool {
 	if !c.aclEnabled() {
 		return true
 	}
 	if c.aclDenyAll {
 		return false
 	}
-	if c.aclErr != nil || c.aclVis == nil {
+	if c.aclErr != nil || c.aclRes == nil {
 		return c.aclVisibilityFailOpen()
 	}
-	return c.aclVis.AllowsAPI(name)
-}
-
-// aclAllowsOperation reports whether an operation is visible. Fail-open.
-func (c *CLI) aclAllowsOperation(api, op string) bool {
-	if !c.aclEnabled() {
-		return true
-	}
-	if c.aclDenyAll {
+	set, _, ok := c.cachedOperationSetStatusForAPI(apiName, apiCfg, "default")
+	if !ok {
 		return false
 	}
-	if c.aclErr != nil || c.aclVis == nil {
-		return c.aclVisibilityFailOpen()
+	for _, op := range set.Operations {
+		if op.Perm != "" && c.aclRes.AllowsPerm(op.Perm) {
+			return true
+		}
 	}
-	return c.aclVis.AllowsOperation(api, op)
+	return false
 }
 
-// filterACLOperations returns the operations visible to the current subject.
-// Operations without an ID are kept (they cannot be matched against the ACL).
-func (c *CLI) filterACLOperations(apiName string, ops []spec.Operation) []spec.Operation {
-	if !c.aclEnabled() || c.aclErr != nil || c.aclVis == nil {
+// filterACLOperations returns the operations whose perm is granted. Operations
+// without a perm are dropped (deny-by-default).
+func (c *CLI) filterACLOperations(ops []spec.Operation) []spec.Operation {
+	if !c.aclEnabled() {
 		return ops
+	}
+	if c.aclErr != nil || c.aclRes == nil {
+		if c.aclVisibilityFailOpen() {
+			// Fail-open keeps marked operations but still drops unmarked ones
+			// (deny-by-default is independent of ACL availability).
+			out := make([]spec.Operation, 0, len(ops))
+			for _, op := range ops {
+				if op.Perm != "" {
+					out = append(out, op)
+				}
+			}
+			return out
+		}
+		return nil
 	}
 	out := make([]spec.Operation, 0, len(ops))
 	for _, op := range ops {
-		if op.ID == "" || c.aclVis.AllowsOperation(apiName, op.ID) {
+		if c.aclRes.AllowsPerm(op.Perm) {
 			out = append(out, op)
 		}
 	}
@@ -119,7 +153,7 @@ func (c *CLI) filterACLOperations(apiName string, ops []spec.Operation) []spec.O
 }
 
 // aclEnforce gates an outbound request before it is sent. op may be nil for
-// generic/raw-URL requests (API-level enforcement only). method determines the
+// generic/raw-URL requests (API-level enforcement). method determines the
 // read/write fail semantics.
 func (c *CLI) aclEnforce(apiName, method string, op *spec.Operation) error {
 	if !c.aclEnabled() || !c.cfg.ACL.ACLEnforcementEnabled() {
@@ -134,7 +168,7 @@ func (c *CLI) aclEnforce(apiName, method string, op *spec.Operation) error {
 		return nil
 	}
 
-	if c.aclErr != nil {
+	if c.aclErr != nil || c.aclRes == nil {
 		if write {
 			if c.cfg.ACL.Enforcement.WriteFailMode != acl.FailOpen {
 				return c.aclDenyError(apiName)
@@ -146,18 +180,7 @@ func (c *CLI) aclEnforce(apiName, method string, op *spec.Operation) error {
 		}
 		return nil
 	}
-	if c.aclVis == nil {
-		if write && c.cfg.ACL.Enforcement.WriteFailMode != acl.FailOpen {
-			return c.aclDenyError(apiName)
-		}
-		if !write && c.cfg.ACL.Enforcement.FailMode == acl.FailClosed {
-			return c.aclDenyError(apiName)
-		}
-		return nil
-	}
 
-	// A stale result may still authorize a short write window, but not beyond
-	// enforcement_max_stale.
 	if write && c.aclStale && !c.aclFetchedAt.IsZero() && time.Since(c.aclFetchedAt) > c.aclEnforcementMaxStale {
 		return c.aclDenyError(apiName)
 	}
@@ -168,16 +191,22 @@ func (c *CLI) aclEnforce(apiName, method string, op *spec.Operation) error {
 		}
 		return nil
 	}
-	if !c.aclVis.AllowsAPI(apiName) {
-		return c.aclDenyError(apiName)
+
+	if op != nil {
+		if !c.aclAllowsPerm(op.Perm) {
+			return c.aclDenyError(apiName)
+		}
+		return nil
 	}
-	if op != nil && op.ID != "" && !c.aclVis.AllowsOperation(apiName, op.ID) {
+
+	apiCfg := c.cfg.APIs[apiName]
+	if !c.aclAllowsAPI(apiName, apiCfg) {
 		return c.aclDenyError(apiName)
 	}
 	return nil
 }
 
-// enforceACLOperation gates a generated command using its precise operation.
+// enforceACLOperation gates a generated command using its precise perm.
 func (c *CLI) enforceACLOperation(apiName string, op spec.Operation) error {
 	return c.aclEnforce(apiName, op.Method, &op)
 }
@@ -249,7 +278,7 @@ func (c *CLI) aclCheckManagement(root *cobra.Command, args []string) error {
 	if required == "" {
 		required = acl.CapManageAPIs
 	}
-	if c.aclVis != nil && (c.aclVis.Capabilities.Has(required) || c.aclVis.Capabilities.Admin) {
+	if c.aclRes != nil && c.aclRes.Subject != nil && (c.aclRes.Subject.Capabilities.Has(required) || c.aclRes.Subject.Capabilities.Admin) {
 		return nil
 	}
 	if c.aclAllowlisted(path) {
@@ -304,19 +333,20 @@ func (c *CLI) runACLStatus(cmd *cobra.Command) error {
 		fmt.Fprintln(c.Stdout, "ACL: disabled")
 		return nil
 	}
-	if strings.TrimSpace(c.cfg.ACL.Request.URL) == "" {
-		fmt.Fprintln(c.Stdout, "ACL: enabled but no endpoint configured; feature inactive")
+	if strings.TrimSpace(c.cfg.ACL.Request.URL) == "" || strings.TrimSpace(c.cfg.ACL.Policy.URL) == "" {
+		fmt.Fprintln(c.Stdout, "ACL: enabled but roles/policy endpoints not configured; feature inactive")
 		return nil
 	}
-	fmt.Fprintf(c.Stdout, "ACL: enabled\n")
-	fmt.Fprintf(c.Stdout, "endpoint: %s\n", c.cfg.ACL.Request.URL)
+	fmt.Fprintln(c.Stdout, "ACL: enabled")
+	fmt.Fprintf(c.Stdout, "roles endpoint: %s\n", c.cfg.ACL.Request.URL)
+	fmt.Fprintf(c.Stdout, "policy endpoint: %s\n", c.cfg.ACL.Policy.URL)
 	fmt.Fprintf(c.Stdout, "identity template: %s\n", printableACLIdentity(c.cfg.ACL.Identity))
 	fmt.Fprintf(c.Stdout, "identity present: %v\n", c.aclIdentity != "")
 	if c.aclErr != nil {
 		fmt.Fprintf(c.Stdout, "status: error (%v)\n", c.aclErr)
 		return nil
 	}
-	if c.aclVis == nil {
+	if c.aclRes == nil {
 		fmt.Fprintln(c.Stdout, "status: no data (fail-open)")
 		return nil
 	}
@@ -325,10 +355,16 @@ func (c *CLI) runACLStatus(cmd *cobra.Command) error {
 		stale = " (stale)"
 	}
 	fmt.Fprintf(c.Stdout, "status: ok%s\n", stale)
-	fmt.Fprintf(c.Stdout, "revision: %s\n", c.aclVis.Revision)
-	fmt.Fprintf(c.Stdout, "visible APIs: %s\n", strings.Join(sortedACLKeys(c.aclVis.APIs), ", "))
-	fmt.Fprintf(c.Stdout, "manage_apis: %v\n", c.aclVis.Capabilities.ManageAPIs)
-	fmt.Fprintf(c.Stdout, "admin: %v\n", c.aclVis.Capabilities.Admin)
+	if c.aclRes.Policy != nil {
+		fmt.Fprintf(c.Stdout, "policy revision: %s\n", c.aclRes.Policy.Revision)
+		fmt.Fprintf(c.Stdout, "policy roles: %d\n", len(c.aclRes.Policy.RolePerms))
+	}
+	if c.aclRes.Subject != nil {
+		fmt.Fprintf(c.Stdout, "subject roles: %s\n", strings.Join(c.aclRes.Subject.Roles, ", "))
+		fmt.Fprintf(c.Stdout, "manage_apis: %v\n", c.aclRes.Subject.Capabilities.ManageAPIs)
+		fmt.Fprintf(c.Stdout, "admin: %v\n", c.aclRes.Subject.Capabilities.Admin)
+	}
+	fmt.Fprintf(c.Stdout, "granted perms: %d\n", len(c.aclRes.Perms()))
 	return nil
 }
 

@@ -19,19 +19,25 @@ import (
 	"github.com/rest-sh/restish/v2/internal/fileutil"
 )
 
-const aclCacheSchema = 1
+const (
+	aclCacheSchema = 1
+	subjectKind    = "subject"
+	policyKind     = "policy"
+)
 
 // Result is the outcome of a Load call.
 type Result struct {
-	// V is the visibility data. It may be nil when Err is non-nil.
-	V *Visibility
-	// Stale reports that V was served from an expired cache entry.
+	// Res is the joined subject+policy resolution. It may be nil when Err is
+	// non-nil.
+	Res *Resolution
+	// Stale reports that the result was served from at least one expired cache
+	// entry.
 	Stale bool
 	// Err is non-nil only when no usable result (fresh or stale) exists.
 	Err error
 }
 
-// Loader fetches and caches per-user visibility results.
+// Loader fetches and caches the per-user roles and the shared role→perm policy.
 type Loader struct {
 	cfg      config.ACLConfig
 	lookup   Resolver
@@ -39,12 +45,20 @@ type Loader struct {
 	cacheDir string
 	now      func() time.Time
 
-	mu  sync.Mutex
-	mem map[string]*cacheEntry
+	mu        sync.Mutex
+	subjMem   map[string]*subjectCacheEntry
+	policyMem *policyCacheEntry
 }
 
-type cacheEntry struct {
-	v         *Visibility
+type subjectCacheEntry struct {
+	s         *Subject
+	fetchedAt time.Time
+	expiresAt time.Time
+	negative  bool
+}
+
+type policyCacheEntry struct {
+	p         *Policy
 	fetchedAt time.Time
 	expiresAt time.Time
 	negative  bool
@@ -58,7 +72,7 @@ func NewLoader(cfg config.ACLConfig, cacheDir string) (*Loader, error) {
 		lookup:   os.LookupEnv,
 		cacheDir: cacheDir,
 		now:      time.Now,
-		mem:      map[string]*cacheEntry{},
+		subjMem:  map[string]*subjectCacheEntry{},
 	}
 	l.client = &http.Client{Timeout: l.requestTimeout()}
 	return l, nil
@@ -78,6 +92,9 @@ func (l *Loader) requestTimeout() time.Duration {
 }
 
 func (l *Loader) ttl() time.Duration { return durationOrDefault(l.cfg.Cache.TTL, 60*time.Second) }
+func (l *Loader) policyTTL() time.Duration {
+	return durationOrDefault(l.cfg.Cache.PolicyTTL, 5*time.Minute)
+}
 func (l *Loader) negativeTTL() time.Duration {
 	return durationOrDefault(l.cfg.Cache.NegativeTTL, 30*time.Second)
 }
@@ -94,175 +111,299 @@ func (l *Loader) ResolveIdentity() (string, error) {
 	return Expand(tmpl, l.lookup, "", l.cfg.MissingEnv)
 }
 
-// Load returns the visibility for identity, consulting the in-memory and disk
-// caches before contacting the ACL RPC endpoint.
+// Load returns the joined resolution for identity, consulting the in-memory and
+// disk caches for both the subject roles and the shared policy before
+// contacting the ACL endpoints.
 func (l *Loader) Load(ctx context.Context, identity string) Result {
-	key := l.cacheKey(identity)
+	subject, subjectStale, subjectErr := l.loadSubject(ctx, identity)
+	policy, policyStale, policyErr := l.loadPolicy(ctx)
+
+	if subjectErr != nil || policyErr != nil {
+		if subjectErr != nil {
+			return Result{Err: fmt.Errorf("%w: subject roles: %v", ErrUnavailable, subjectErr)}
+		}
+		return Result{Err: fmt.Errorf("%w: policy catalog: %v", ErrUnavailable, policyErr)}
+	}
+
+	res := BuildResolution(subject, policy)
+	return Result{Res: res, Stale: subjectStale || policyStale}
+}
+
+// loadSubject fetches and caches the per-user role membership.
+func (l *Loader) loadSubject(ctx context.Context, identity string) (*Subject, bool, error) {
+	key := l.subjectCacheKey(identity)
 	now := l.now()
 
-	if e := l.mem[key]; e != nil {
-		if now.Before(e.expiresAt) {
-			return Result{V: e.v, Stale: false}
-		}
-		// Expired in-memory entry is still usable as stale.
+	l.mu.Lock()
+	mem := l.subjMem[key]
+	l.mu.Unlock()
+	if mem != nil && now.Before(mem.expiresAt) {
+		return mem.s, false, nil
 	}
-
 	if l.cacheDir != "" {
-		if e, ok := l.loadDisk(key, identity); ok {
+		if e, ok := l.loadSubjectDisk(key); ok {
 			if now.Before(e.expiresAt) {
-				l.mem[key] = e
-				return Result{V: e.v, Stale: false}
+				l.storeSubjectMem(key, e)
+				return e.s, false, nil
 			}
 			if now.Before(e.expiresAt.Add(l.maxStale())) {
-				l.mem[key] = e
-				return Result{V: e.v, Stale: true}
+				l.storeSubjectMem(key, e)
+				return e.s, true, nil
 			}
 		}
 	}
 
-	v, expiresAt, err := l.fetch(ctx, identity)
+	s, expiresAt, err := l.fetchSubject(ctx, identity)
 	if err != nil {
-		if e := l.mem[key]; e != nil && now.Before(e.expiresAt.Add(l.maxStale())) {
-			return Result{V: e.v, Stale: true}
+		if mem != nil && now.Before(mem.expiresAt.Add(l.maxStale())) {
+			return mem.s, true, nil
 		}
 		if l.cacheDir != "" {
-			if e, ok := l.loadDisk(key, identity); ok && now.Before(e.expiresAt.Add(l.maxStale())) {
-				l.mem[key] = e
-				return Result{V: e.v, Stale: true}
+			if e, ok := l.loadSubjectDisk(key); ok && now.Before(e.expiresAt.Add(l.maxStale())) {
+				l.storeSubjectMem(key, e)
+				return e.s, true, nil
 			}
 		}
-		l.storeNegative(key, identity, now)
-		return Result{Err: fmt.Errorf("%w: %v", ErrUnavailable, err)}
+		l.storeSubjectNegative(key, now)
+		return nil, false, err
 	}
 
-	e := &cacheEntry{v: v, fetchedAt: now, expiresAt: expiresAt}
-	l.mem[key] = e
-	l.saveDisk(key, identity, e, now)
-	return Result{V: v, Stale: false}
+	e := &subjectCacheEntry{s: s, fetchedAt: now, expiresAt: expiresAt}
+	l.storeSubjectMem(key, e)
+	l.saveSubjectDisk(key, e)
+	return s, false, nil
 }
 
-func (l *Loader) storeNegative(key, identity string, now time.Time) {
-	e := &cacheEntry{fetchedAt: now, expiresAt: now.Add(l.negativeTTL()), negative: true}
-	l.mem[key] = e
+// loadPolicy fetches and caches the shared role→perm catalog.
+func (l *Loader) loadPolicy(ctx context.Context) (*Policy, bool, error) {
+	key := l.policyCacheKey()
+	now := l.now()
+
+	if l.policyMem != nil && now.Before(l.policyMem.expiresAt) {
+		return l.policyMem.p, false, nil
+	}
 	if l.cacheDir != "" {
-		l.saveDisk(key, identity, e, now)
+		if e, ok := l.loadPolicyDisk(key); ok {
+			if now.Before(e.expiresAt) {
+				l.policyMem = e
+				return e.p, false, nil
+			}
+			if now.Before(e.expiresAt.Add(l.maxStale())) {
+				l.policyMem = e
+				return e.p, true, nil
+			}
+		}
 	}
+
+	p, expiresAt, err := l.fetchPolicy(ctx)
+	if err != nil {
+		if l.policyMem != nil && now.Before(l.policyMem.expiresAt.Add(l.maxStale())) {
+			return l.policyMem.p, true, nil
+		}
+		if l.cacheDir != "" {
+			if e, ok := l.loadPolicyDisk(key); ok && now.Before(e.expiresAt.Add(l.maxStale())) {
+				l.policyMem = e
+				return e.p, true, nil
+			}
+		}
+		l.policyMem = &policyCacheEntry{fetchedAt: now, expiresAt: now.Add(l.negativeTTL()), negative: true}
+		return nil, false, err
+	}
+
+	e := &policyCacheEntry{p: p, fetchedAt: now, expiresAt: expiresAt}
+	l.policyMem = e
+	l.savePolicyDisk(key, e)
+	return p, false, nil
 }
 
-func (l *Loader) cacheKey(identity string) string {
-	endpoint := l.cfg.Request.URL
-	h := sha256.Sum256([]byte(fmt.Sprintf("%s|%d|%s|%s|%s", l.cfg.Cache.KeyPrefix, aclCacheSchema, endpoint, identity, l.cfg.Cache.KeySuffix)))
+func (l *Loader) storeSubjectMem(key string, e *subjectCacheEntry) {
+	l.mu.Lock()
+	l.subjMem[key] = e
+	l.mu.Unlock()
+}
+
+func (l *Loader) storeSubjectNegative(key string, now time.Time) {
+	l.storeSubjectMem(key, &subjectCacheEntry{fetchedAt: now, expiresAt: now.Add(l.negativeTTL()), negative: true})
+}
+
+func (l *Loader) cacheKeyBase(kind, endpoint, identity string) string {
+	h := sha256.Sum256([]byte(fmt.Sprintf("%s|%d|%s|%s|%s|%s", l.cfg.Cache.KeyPrefix, aclCacheSchema, kind, endpoint, identity, l.cfg.Cache.KeySuffix)))
 	return hex.EncodeToString(h[:])
 }
 
-func (l *Loader) diskPath(key string) string {
-	return filepath.Join(l.cacheDir, "acl", key+".json")
+func (l *Loader) subjectCacheKey(identity string) string {
+	return l.cacheKeyBase(subjectKind, l.cfg.Request.URL, identity)
 }
 
-type diskEntry struct {
-	Schema       int                 `json:"schema"`
-	Identity     string              `json:"identity,omitempty"`
-	Revision     string              `json:"revision,omitempty"`
-	FetchedAt    time.Time           `json:"fetched_at"`
-	ExpiresAt    time.Time           `json:"expires_at"`
-	Negative     bool                `json:"negative,omitempty"`
-	APIs         []string            `json:"apis,omitempty"`
-	Operations   map[string][]string `json:"operations,omitempty"`
-	Capabilities Capabilities        `json:"capabilities,omitempty"`
+func (l *Loader) policyCacheKey() string {
+	return l.cacheKeyBase(policyKind, l.cfg.Policy.URL, "")
 }
 
-func (l *Loader) saveDisk(key, identity string, e *cacheEntry, now time.Time) {
+func (l *Loader) diskPath(kind, key string) string {
+	return filepath.Join(l.cacheDir, "acl", kind, key+".json")
+}
+
+// ---- subject disk cache ----
+
+type subjectDiskEntry struct {
+	Schema       int          `json:"schema"`
+	Identity     string       `json:"identity,omitempty"`
+	Roles        []string     `json:"roles,omitempty"`
+	Capabilities Capabilities `json:"capabilities,omitempty"`
+	FetchedAt    time.Time    `json:"fetched_at"`
+	ExpiresAt    time.Time    `json:"expires_at"`
+	Negative     bool         `json:"negative,omitempty"`
+}
+
+func (l *Loader) saveSubjectDisk(key string, e *subjectCacheEntry) {
 	if l.cacheDir == "" {
 		return
 	}
-	entry := diskEntry{
-		Schema:    aclCacheSchema,
-		Identity:  identity,
-		Negative:  e.negative,
-		FetchedAt: e.fetchedAt,
-		ExpiresAt: e.expiresAt,
+	entry := subjectDiskEntry{Schema: aclCacheSchema, FetchedAt: e.fetchedAt, ExpiresAt: e.expiresAt, Negative: e.negative}
+	if e.s != nil {
+		entry.Identity = e.s.Identity
+		entry.Roles = e.s.Roles
+		entry.Capabilities = e.s.Capabilities
 	}
-	if e.v != nil {
-		entry.Revision = e.v.Revision
-		entry.APIs = sortedKeys(e.v.APIs)
-		entry.Operations = make(map[string][]string, len(e.v.Operations))
-		for api, ops := range e.v.Operations {
-			entry.Operations[api] = sortedKeys(ops)
+	l.writeDisk(subjectKind, key, entry)
+}
+
+func (l *Loader) loadSubjectDisk(key string) (*subjectCacheEntry, bool) {
+	var entry subjectDiskEntry
+	if !l.readDisk(subjectKind, key, &entry) {
+		return nil, false
+	}
+	if entry.Negative {
+		return &subjectCacheEntry{fetchedAt: entry.FetchedAt, expiresAt: entry.ExpiresAt, negative: true}, true
+	}
+	s := &Subject{Identity: entry.Identity, Roles: entry.Roles, Capabilities: entry.Capabilities, FetchedAt: entry.FetchedAt, ExpiresAt: entry.ExpiresAt}
+	return &subjectCacheEntry{s: s, fetchedAt: entry.FetchedAt, expiresAt: entry.ExpiresAt}, true
+}
+
+// ---- policy disk cache ----
+
+type policyDiskEntry struct {
+	Schema    int                 `json:"schema"`
+	Revision  string              `json:"revision,omitempty"`
+	RolePerms map[string][]string `json:"role_perms,omitempty"`
+	FetchedAt time.Time           `json:"fetched_at"`
+	ExpiresAt time.Time           `json:"expires_at"`
+	Negative  bool                `json:"negative,omitempty"`
+}
+
+func (l *Loader) savePolicyDisk(key string, e *policyCacheEntry) {
+	if l.cacheDir == "" {
+		return
+	}
+	entry := policyDiskEntry{Schema: aclCacheSchema, FetchedAt: e.fetchedAt, ExpiresAt: e.expiresAt, Negative: e.negative}
+	if e.p != nil {
+		entry.Revision = e.p.Revision
+		entry.RolePerms = make(map[string][]string, len(e.p.RolePerms))
+		for role, perms := range e.p.RolePerms {
+			entry.RolePerms[role] = sortedPerms(perms)
 		}
-		entry.Capabilities = e.v.Capabilities
 	}
-	data, err := json.Marshal(entry)
+	l.writeDisk(policyKind, key, entry)
+}
+
+func (l *Loader) loadPolicyDisk(key string) (*policyCacheEntry, bool) {
+	var entry policyDiskEntry
+	if !l.readDisk(policyKind, key, &entry) {
+		return nil, false
+	}
+	if entry.Negative {
+		return &policyCacheEntry{fetchedAt: entry.FetchedAt, expiresAt: entry.ExpiresAt, negative: true}, true
+	}
+	p := &Policy{Revision: entry.Revision, RolePerms: make(map[string]map[string]bool, len(entry.RolePerms)), FetchedAt: entry.FetchedAt, ExpiresAt: entry.ExpiresAt}
+	for role, perms := range entry.RolePerms {
+		p.RolePerms[role] = setFromKeys(perms)
+	}
+	return &policyCacheEntry{p: p, fetchedAt: entry.FetchedAt, expiresAt: entry.ExpiresAt}, true
+}
+
+func (l *Loader) writeDisk(kind, key string, v any) {
+	data, err := json.Marshal(v)
 	if err != nil {
 		return
 	}
-	_ = fileutil.AtomicWriteFile(l.diskPath(key), append(data, '\n'), fileutil.AtomicWriteOptions{
+	_ = fileutil.AtomicWriteFile(l.diskPath(kind, key), append(data, '\n'), fileutil.AtomicWriteOptions{
 		FileMode: 0o600, DirMode: 0o700,
 	})
 }
 
-func (l *Loader) loadDisk(key, identity string) (*cacheEntry, bool) {
-	data, err := os.ReadFile(l.diskPath(key))
+func (l *Loader) readDisk(kind, key string, v any) bool {
+	data, err := os.ReadFile(l.diskPath(kind, key))
 	if err != nil {
-		return nil, false
+		return false
 	}
-	var entry diskEntry
-	if err := json.Unmarshal(data, &entry); err != nil {
-		return nil, false
+	if err := json.Unmarshal(data, v); err != nil {
+		return false
 	}
-	if entry.Schema > aclCacheSchema {
-		return nil, false
-	}
-	if entry.Negative {
-		return &cacheEntry{fetchedAt: entry.FetchedAt, expiresAt: entry.ExpiresAt, negative: true}, true
-	}
-	v := &Visibility{
-		Identity:     entry.Identity,
-		APIs:         setFromKeys(entry.APIs),
-		Operations:   make(map[string]map[string]bool, len(entry.Operations)),
-		Capabilities: entry.Capabilities,
-		Revision:     entry.Revision,
-		FetchedAt:    entry.FetchedAt,
-		ExpiresAt:    entry.ExpiresAt,
-	}
-	for api, ops := range entry.Operations {
-		v.Operations[api] = setFromKeys(ops)
-	}
-	return &cacheEntry{v: v, fetchedAt: entry.FetchedAt, expiresAt: entry.ExpiresAt}, true
+	return true
 }
 
-type rpcResponse struct {
-	Subject      string              `json:"subject"`
-	APIs         []string            `json:"apis"`
-	Operations   map[string][]string `json:"operations"`
-	Capabilities Capabilities        `json:"capabilities"`
-	Revision     string              `json:"revision"`
-	ExpiresAt    string              `json:"expires_at"`
+// ---- HTTP fetches ----
+
+type subjectResponse struct {
+	Subject      string       `json:"subject"`
+	Roles        []string     `json:"roles"`
+	Capabilities Capabilities `json:"capabilities"`
+	ExpiresAt    string       `json:"expires_at"`
 }
 
-func (l *Loader) fetch(ctx context.Context, identity string) (*Visibility, time.Time, error) {
-	reqCfg := l.cfg.Request
+type policyResponse struct {
+	Revision  string              `json:"revision"`
+	Roles     map[string][]string `json:"roles"`
+	ExpiresAt string              `json:"expires_at"`
+}
 
-	rawURL, err := Expand(reqCfg.URL, l.lookup, identity, l.cfg.MissingEnv)
+func (l *Loader) fetchSubject(ctx context.Context, identity string) (*Subject, time.Time, error) {
+	var resp subjectResponse
+	expiresAt, err := l.doRequest(ctx, l.cfg.Request, identity, &resp)
 	if err != nil {
 		return nil, time.Time{}, err
+	}
+	now := l.now()
+	s := &Subject{Identity: identity, Roles: resp.Roles, Capabilities: resp.Capabilities, FetchedAt: now, ExpiresAt: expiresAt}
+	return s, expiresAt, nil
+}
+
+func (l *Loader) fetchPolicy(ctx context.Context) (*Policy, time.Time, error) {
+	var resp policyResponse
+	expiresAt, err := l.doRequest(ctx, l.cfg.Policy, "", &resp)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	now := l.now()
+	p := &Policy{Revision: resp.Revision, RolePerms: make(map[string]map[string]bool, len(resp.Roles)), FetchedAt: now, ExpiresAt: expiresAt}
+	for role, perms := range resp.Roles {
+		p.RolePerms[role] = setFromKeys(perms)
+	}
+	return p, expiresAt, nil
+}
+
+// doRequest builds and executes one ACL endpoint request, interpolating env
+// placeholders, and decodes the JSON response into out.
+func (l *Loader) doRequest(ctx context.Context, reqCfg config.ACLRequestConfig, identity string, out any) (time.Time, error) {
+	rawURL, err := Expand(reqCfg.URL, l.lookup, identity, l.cfg.MissingEnv)
+	if err != nil {
+		return time.Time{}, err
 	}
 	method := strings.ToUpper(strings.TrimSpace(reqCfg.Method))
 	if method == "" {
 		method = defaultMethod(reqCfg)
 	}
-
 	bodyBytes, contentType, err := l.buildBody(reqCfg, identity)
 	if err != nil {
-		return nil, time.Time{}, err
+		return time.Time{}, err
 	}
-
 	var bodyReader io.Reader
 	if bodyBytes != nil {
 		bodyReader = bytes.NewReader(bodyBytes)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, rawURL, bodyReader)
 	if err != nil {
-		return nil, time.Time{}, err
+		return time.Time{}, err
 	}
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
@@ -270,7 +411,7 @@ func (l *Loader) fetch(ctx context.Context, identity string) (*Visibility, time.
 	for k, v := range reqCfg.Headers {
 		ev, err := Expand(v, l.lookup, identity, l.cfg.MissingEnv)
 		if err != nil {
-			return nil, time.Time{}, err
+			return time.Time{}, err
 		}
 		if ev == "" && l.cfg.ACLOmitEmpty() {
 			continue
@@ -281,7 +422,7 @@ func (l *Loader) fetch(ctx context.Context, identity string) (*Visibility, time.
 	for k, v := range reqCfg.Query {
 		ev, err := Expand(v, l.lookup, identity, l.cfg.MissingEnv)
 		if err != nil {
-			return nil, time.Time{}, err
+			return time.Time{}, err
 		}
 		if ev == "" && l.cfg.ACLOmitEmpty() {
 			continue
@@ -292,41 +433,36 @@ func (l *Loader) fetch(ctx context.Context, identity string) (*Visibility, time.
 
 	resp, err := l.client.Do(req)
 	if err != nil {
-		return nil, time.Time{}, err
+		return time.Time{}, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, time.Time{}, fmt.Errorf("ACL endpoint returned %s: %s", resp.Status, strings.TrimSpace(string(b)))
+		return time.Time{}, fmt.Errorf("ACL endpoint returned %s: %s", resp.Status, strings.TrimSpace(string(b)))
 	}
-	var rpc rpcResponse
-	if err := json.NewDecoder(resp.Body).Decode(&rpc); err != nil {
-		return nil, time.Time{}, fmt.Errorf("decode ACL response: %w", err)
+	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+		return time.Time{}, fmt.Errorf("decode ACL response: %w", err)
 	}
 
 	now := l.now()
 	expiresAt := now.Add(l.ttl())
-	if rpc.ExpiresAt != "" {
-		if t, err := time.Parse(time.RFC3339, rpc.ExpiresAt); err == nil {
-			if t.After(now) {
-				expiresAt = t
-			}
+	if raw := aclResponseExpiresAt(out); raw != "" {
+		if t, err := time.Parse(time.RFC3339, raw); err == nil && t.After(now) {
+			expiresAt = t
 		}
 	}
+	return expiresAt, nil
+}
 
-	v := &Visibility{
-		Identity:     identity,
-		APIs:         setFromKeys(rpc.APIs),
-		Operations:   make(map[string]map[string]bool, len(rpc.Operations)),
-		Capabilities: rpc.Capabilities,
-		Revision:     rpc.Revision,
-		FetchedAt:    now,
-		ExpiresAt:    expiresAt,
+func aclResponseExpiresAt(out any) string {
+	switch v := out.(type) {
+	case *subjectResponse:
+		return v.ExpiresAt
+	case *policyResponse:
+		return v.ExpiresAt
+	default:
+		return ""
 	}
-	for api, ops := range rpc.Operations {
-		v.Operations[api] = setFromKeys(ops)
-	}
-	return v, expiresAt, nil
 }
 
 func (l *Loader) buildBody(reqCfg config.ACLRequestConfig, identity string) ([]byte, string, error) {
@@ -379,7 +515,7 @@ func setFromKeys(keys []string) map[string]bool {
 	return out
 }
 
-func sortedKeys(m map[string]bool) []string {
+func sortedPerms(m map[string]bool) []string {
 	if len(m) == 0 {
 		return nil
 	}
@@ -387,14 +523,10 @@ func sortedKeys(m map[string]bool) []string {
 	for k := range m {
 		out = append(out, k)
 	}
-	sortStrings(out)
-	return out
-}
-
-func sortStrings(s []string) {
-	for i := 1; i < len(s); i++ {
-		for j := i; j > 0 && s[j] < s[j-1]; j-- {
-			s[j], s[j-1] = s[j-1], s[j]
+	for i := 1; i < len(out); i++ {
+		for j := i; j > 0 && out[j] < out[j-1]; j-- {
+			out[j], out[j-1] = out[j-1], out[j]
 		}
 	}
+	return out
 }

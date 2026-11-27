@@ -1,6 +1,15 @@
-// Package acl implements per-user API/operation visibility and request
-// enforcement for the Restish CLI. It is a leaf package: it imports only the
-// stdlib and the config package, never the CLI, so it stays unit-testable.
+// Package acl implements per-user command visibility and request enforcement
+// for the Restish CLI using a role → permission-point model.
+//
+// The model has three layers:
+//
+//	command  → perm        (static, from the OpenAPI x-perm extension)
+//	role     → perms       (shared policy catalog, TTL-refreshed)
+//	subject  → roles       (per-user, fetched per invocation)
+//
+// The client joins them: a command is visible/executable iff its perm is in the
+// union of the subject's roles' perms. This package is a leaf package: it
+// imports only the stdlib and the config package, never the CLI.
 package acl
 
 import (
@@ -47,45 +56,60 @@ func (c Capabilities) Has(name string) bool {
 	}
 }
 
-// Visibility is the resolved per-user command/operation surface.
-type Visibility struct {
-	Identity     string                     `json:"-"`
-	APIs         map[string]bool            `json:"-"`
-	Operations   map[string]map[string]bool `json:"-"`
-	Capabilities Capabilities               `json:"-"`
-	Revision     string                     `json:"-"`
-	ExpiresAt    time.Time                  `json:"-"`
-	FetchedAt    time.Time                  `json:"-"`
+// Policy is the shared role → permission-point catalog.
+type Policy struct {
+	Revision  string                     `json:"-"`
+	RolePerms map[string]map[string]bool `json:"-"`
+	FetchedAt time.Time                  `json:"-"`
+	ExpiresAt time.Time                  `json:"-"`
 }
 
-// AllowsAPI reports whether the named API is visible to the subject.
-func (v *Visibility) AllowsAPI(name string) bool {
-	if v == nil {
-		return true
-	}
-	if len(v.APIs) == 0 {
-		return true
-	}
-	return v.APIs[name]
+// Subject is the per-user role membership returned by the roles RPC.
+type Subject struct {
+	Identity     string       `json:"-"`
+	Roles        []string     `json:"-"`
+	Capabilities Capabilities `json:"-"`
+	FetchedAt    time.Time    `json:"-"`
+	ExpiresAt    time.Time    `json:"-"`
 }
 
-// AllowsOperation reports whether the operation is visible to the subject.
-// An API that is not visible implies none of its operations are visible.
-func (v *Visibility) AllowsOperation(api, op string) bool {
-	if v == nil {
-		return true
+// Resolution is the joined subject + policy with the permission set resolved.
+type Resolution struct {
+	Subject *Subject `json:"-"`
+	Policy  *Policy  `json:"-"`
+
+	// perms is the union of the subject's roles' permission points, computed
+	// once when the resolution is built.
+	perms map[string]bool
+}
+
+// Perms returns the resolved permission-point set for the subject.
+func (r *Resolution) Perms() map[string]bool {
+	if r == nil {
+		return nil
 	}
-	if len(v.APIs) > 0 && !v.APIs[api] {
+	return r.perms
+}
+
+// AllowsPerm reports whether the subject is granted the permission point.
+// An empty perm is never granted (deny-by-default).
+func (r *Resolution) AllowsPerm(perm string) bool {
+	if perm == "" || r == nil || r.perms == nil {
 		return false
 	}
-	ops := v.Operations[api]
-	if len(ops) == 0 {
-		return true
-	}
-	return ops[op]
+	return r.perms[perm]
 }
 
-// Empty reports whether the result carries no data at all.
-func (v *Visibility) Empty() bool {
-	return v == nil || (len(v.APIs) == 0 && len(v.Operations) == 0)
+// BuildResolution joins a subject with a policy and resolves the perm set.
+func BuildResolution(subject *Subject, policy *Policy) *Resolution {
+	r := &Resolution{Subject: subject, Policy: policy}
+	if subject != nil && policy != nil {
+		r.perms = map[string]bool{}
+		for _, role := range subject.Roles {
+			for perm := range policy.RolePerms[role] {
+				r.perms[perm] = true
+			}
+		}
+	}
+	return r
 }

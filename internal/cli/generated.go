@@ -67,7 +67,10 @@ func (c *CLI) buildAPICommandFromOperationSet(apiName string, apiCfg *config.API
 	if ops == nil {
 		return nil
 	}
-	ops = c.filterACLOperations(apiName, ops)
+	ops = c.filterACLOperations(ops)
+	if len(ops) == 0 {
+		return nil
+	}
 	for _, warning := range set.Warnings {
 		c.generatedWarnf("API %q: %s", apiName, warning)
 	}

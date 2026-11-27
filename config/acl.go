@@ -33,8 +33,11 @@ type ACLConfig struct {
 	// whose resolved value is empty.
 	OmitEmpty *bool `json:"omit_empty,omitempty"`
 
-	// Request describes the ACL visibility RPC.
+	// Request describes the per-user roles RPC (lightweight, per invocation).
 	Request ACLRequestConfig `json:"request,omitempty"`
+
+	// Policy describes the role→perms catalog RPC (shared, TTL-refreshed).
+	Policy ACLRequestConfig `json:"policy,omitempty"`
 
 	// Cache controls ACL result caching.
 	Cache ACLCacheConfig `json:"cache,omitempty"`
@@ -64,6 +67,7 @@ type ACLRequestConfig struct {
 // ACLCacheConfig controls ACL result caching, keyed by the resolved identity.
 type ACLCacheConfig struct {
 	TTL                   string `json:"ttl,omitempty"`
+	PolicyTTL             string `json:"policy_ttl,omitempty"`
 	NegativeTTL           string `json:"negative_ttl,omitempty"`
 	MaxStale              string `json:"max_stale,omitempty"`
 	EnforcementMaxStale   string `json:"enforcement_max_stale,omitempty"`
@@ -172,6 +176,7 @@ func ValidateACL(acl *ACLConfig) error {
 		raw  string
 	}{
 		{"acl.cache.ttl", acl.Cache.TTL},
+		{"acl.cache.policy_ttl", acl.Cache.PolicyTTL},
 		{"acl.cache.negative_ttl", acl.Cache.NegativeTTL},
 		{"acl.cache.max_stale", acl.Cache.MaxStale},
 		{"acl.cache.enforcement_max_stale", acl.Cache.EnforcementMaxStale},
@@ -180,25 +185,34 @@ func ValidateACL(acl *ACLConfig) error {
 			return err
 		}
 	}
-	if acl.Request.URL == "" {
-		// Feature enabled but no endpoint: behave as if disabled. Not an error.
+	if err := validateACLEndpoint("acl.request", acl.Request); err != nil {
+		return err
+	}
+	if err := validateACLEndpoint("acl.policy", acl.Policy); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateACLEndpoint(name string, req ACLRequestConfig) error {
+	if req.URL == "" {
 		return nil
 	}
-	u, err := url.Parse(acl.Request.URL)
+	u, err := url.Parse(req.URL)
 	if err != nil || u.Host == "" {
-		return fmt.Errorf("acl.request.url must be an absolute URL with a host")
+		return fmt.Errorf("%s.url must be an absolute URL with a host", name)
 	}
-	method := strings.ToUpper(strings.TrimSpace(acl.Request.Method))
+	method := strings.ToUpper(strings.TrimSpace(req.Method))
 	if method == "" {
-		method = defaultACLMethod(acl.Request)
+		method = defaultACLMethod(req)
 	}
 	switch method {
 	case "GET", "POST", "PUT", "PATCH":
 	default:
-		return fmt.Errorf("acl.request.method %q is not supported", method)
+		return fmt.Errorf("%s.method %q is not supported", name, method)
 	}
-	if method == "GET" && len(acl.Request.Body) > 0 {
-		return fmt.Errorf("acl.request.body is not allowed with method GET")
+	if method == "GET" && len(req.Body) > 0 {
+		return fmt.Errorf("%s.body is not allowed with method GET", name)
 	}
 	return nil
 }

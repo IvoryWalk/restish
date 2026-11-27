@@ -1692,7 +1692,7 @@ func (c *CLI) runAPIList(cmd *cobra.Command, args []string) error {
 	}
 	names := make([]string, 0, len(c.cfg.APIs))
 	for name := range c.cfg.APIs {
-		if !c.aclAllowsAPI(name) {
+		if !c.aclAllowsAPI(name, c.cfg.APIs[name]) {
 			continue
 		}
 		names = append(names, name)
@@ -1777,7 +1777,7 @@ func (c *CLI) apiListOperationCount(apiName string, apiCfg *config.APIConfig) in
 	}
 	count := 0
 	for _, op := range set.Operations {
-		if op.ID == "" || c.aclAllowsOperation(apiName, op.ID) {
+		if c.aclAllowsPerm(op.Perm) {
 			count++
 		}
 	}

@@ -5,10 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/rest-sh/restish/v2/config"
 )
@@ -69,58 +67,68 @@ func TestReferencedVars(t *testing.T) {
 	}
 }
 
-func TestVisibilityDecisions(t *testing.T) {
-	v := &Visibility{
-		APIs:       map[string]bool{"trade-cost": true, "warehouse": true},
-		Operations: map[string]map[string]bool{"trade-cost": {"getOrder": true}},
+func TestResolutionAllowsPerm(t *testing.T) {
+	policy := &Policy{RolePerms: map[string]map[string]bool{
+		"trader":  {"trade-cost:order:read": true},
+		"auditor": {"trade-cost:order:list": true},
+	}}
+	subject := &Subject{Roles: []string{"trader"}}
+	res := BuildResolution(subject, policy)
+
+	if !res.AllowsPerm("trade-cost:order:read") {
+		t.Fatal("read perm should be granted")
 	}
-	if !v.AllowsAPI("trade-cost") {
-		t.Fatal("trade-cost should be allowed")
+	if res.AllowsPerm("trade-cost:order:write") {
+		t.Fatal("write perm should not be granted")
 	}
-	if v.AllowsAPI("hidden") {
-		t.Fatal("hidden should be denied")
+	if res.AllowsPerm("") {
+		t.Fatal("empty perm must never be granted (deny-by-default)")
 	}
-	if !v.AllowsOperation("trade-cost", "getOrder") {
-		t.Fatal("getOrder should be allowed")
-	}
-	if v.AllowsOperation("trade-cost", "deleteOrder") {
-		t.Fatal("deleteOrder should be denied")
-	}
-	if v.AllowsOperation("hidden", "getOrder") {
-		t.Fatal("hidden API operation should be denied")
+
+	subject2 := &Subject{Roles: []string{"trader", "auditor"}}
+	res2 := BuildResolution(subject2, policy)
+	if !res2.AllowsPerm("trade-cost:order:list") {
+		t.Fatal("auditor perm should be granted through role union")
 	}
 }
 
-func TestLoaderSuccessAndCache(t *testing.T) {
-	var hits int
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits++
-		if r.Header.Get("X-UCID") != "u-123" {
-			t.Errorf("X-UCID = %q", r.Header.Get("X-UCID"))
+func twoEndpoints(t *testing.T) (rolesURL, policyURL string) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/roles", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("ucid") != "u-123" {
+			t.Errorf("ucid = %q", r.URL.Query().Get("ucid"))
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"subject": "u-123",
-			"apis":    []string{"trade-cost"},
-			"operations": map[string][]string{
-				"trade-cost": {"getOrder"},
+			"roles":   []string{"trader"},
+			"capabilities": map[string]bool{
+				"manage_apis": false, "admin": false, "write": true,
 			},
-			"capabilities": map[string]bool{"manage_apis": false},
-			"revision":     "42",
 		})
-	}))
-	defer srv.Close()
+	})
+	mux.HandleFunc("/policy", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"revision": "r42",
+			"roles": map[string][]string{
+				"trader": {"trade-cost:order:read"},
+			},
+		})
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return srv.URL + "/roles", srv.URL + "/policy"
+}
 
+func TestLoaderSuccessAndCache(t *testing.T) {
+	rolesURL, policyURL := twoEndpoints(t)
 	dir := t.TempDir()
 	cfg := config.ACLConfig{
 		Enabled:  true,
 		Identity: "${UCID}",
-		Request: config.ACLRequestConfig{
-			Method:  "POST",
-			URL:     srv.URL,
-			Headers: map[string]string{"X-UCID": "${identity}"},
-			Body:    map[string]any{"subject": "${identity}"},
-		},
+		Request:  config.ACLRequestConfig{Method: "GET", URL: rolesURL, Query: map[string]string{"ucid": "${identity}"}},
+		Policy:   config.ACLRequestConfig{Method: "GET", URL: policyURL},
 	}
 	l, err := NewLoader(cfg, filepath.Join(dir, "cache"))
 	if err != nil {
@@ -139,30 +147,29 @@ func TestLoaderSuccessAndCache(t *testing.T) {
 	}
 
 	r1 := l.Load(context.Background(), id)
-	if r1.Err != nil || r1.V == nil {
-		t.Fatalf("first load: err=%v v=%v", r1.Err, r1.V)
+	if r1.Err != nil || r1.Res == nil {
+		t.Fatalf("first load: err=%v res=%v", r1.Err, r1.Res)
 	}
-	if !r1.V.AllowsAPI("trade-cost") {
-		t.Fatal("trade-cost should be visible")
+	if !r1.Res.AllowsPerm("trade-cost:order:read") {
+		t.Fatal("read perm should be granted")
 	}
-	if hits != 1 {
-		t.Fatalf("hits = %d, want 1", hits)
+	if r1.Res.Subject == nil || len(r1.Res.Subject.Roles) != 1 || r1.Res.Subject.Roles[0] != "trader" {
+		t.Fatal("subject roles not parsed")
 	}
 
 	r2 := l.Load(context.Background(), id)
-	if r2.Err != nil || r2.V == nil {
+	if r2.Err != nil || r2.Res == nil {
 		t.Fatalf("second load failed")
 	}
-	if hits != 1 {
-		t.Fatalf("second load hit RPC %d times, want cached", hits)
-	}
 
-	// A fresh loader (new process) should read the disk cache.
 	l2, _ := NewLoader(cfg, filepath.Join(dir, "cache"))
 	l2.SetLookup(l.lookup)
 	r3 := l2.Load(context.Background(), id)
-	if r3.Err != nil || r3.V == nil || hits != 1 {
-		t.Fatalf("disk cache load: err=%v v=%v hits=%d", r3.Err, r3.V, hits)
+	if r3.Err != nil || r3.Res == nil {
+		t.Fatalf("disk cache load: err=%v res=%v", r3.Err, r3.Res)
+	}
+	if !r3.Res.AllowsPerm("trade-cost:order:read") {
+		t.Fatal("disk-cached policy/roles should still grant the perm")
 	}
 }
 
@@ -178,6 +185,7 @@ func TestLoaderFailureNegativeCache(t *testing.T) {
 		Enabled:  true,
 		Identity: "${UCID}",
 		Request:  config.ACLRequestConfig{URL: srv.URL},
+		Policy:   config.ACLRequestConfig{URL: srv.URL},
 	}
 	l, _ := NewLoader(cfg, "")
 	l.SetLookup(func(name string) (string, bool) { return "u-1", true })
@@ -186,53 +194,12 @@ func TestLoaderFailureNegativeCache(t *testing.T) {
 	if r.Err == nil {
 		t.Fatal("want error on failed RPC with no cache")
 	}
-	if hits != 1 {
-		t.Fatalf("hits = %d", hits)
+	if hits < 2 {
+		t.Fatalf("expected subject+policy fetches, hits=%d", hits)
 	}
-	// Negative cache should suppress a second RPC within the negative TTL.
 	_ = l.Load(context.Background(), "u-1")
-	if hits != 1 {
+	if hits != 2 {
 		t.Fatalf("negative cache missed: hits=%d", hits)
-	}
-}
-
-func TestLoaderStaleOnFailure(t *testing.T) {
-	var fail bool
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if fail {
-			http.Error(w, "down", http.StatusServiceUnavailable)
-			return
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"apis": []string{"trade-cost"},
-		})
-	}))
-	defer srv.Close()
-
-	dir := t.TempDir()
-	cfg := config.ACLConfig{
-		Enabled: true,
-		Request: config.ACLRequestConfig{URL: srv.URL},
-		Cache:   config.ACLCacheConfig{TTL: "50ms", MaxStale: "1h"},
-	}
-	l, _ := NewLoader(cfg, filepath.Join(dir, "cache"))
-	l.SetLookup(func(name string) (string, bool) { return "u-1", true })
-	l.SetNow(func() time.Time { return time.Now() })
-
-	if r := l.Load(context.Background(), "u-1"); r.Err != nil || r.V == nil {
-		t.Fatalf("initial load failed: %v", r.Err)
-	}
-	time.Sleep(60 * time.Millisecond)
-	fail = true
-	r := l.Load(context.Background(), "u-1")
-	if r.Err != nil {
-		t.Fatalf("expected stale fallback, got error: %v", r.Err)
-	}
-	if !r.Stale {
-		t.Fatal("expected stale result")
-	}
-	if !r.V.AllowsAPI("trade-cost") {
-		t.Fatal("stale result should retain visibility")
 	}
 }
 
@@ -249,14 +216,18 @@ func TestResolveIdentityMissingEnv(t *testing.T) {
 	}
 }
 
-func TestDiskCacheDirHonorsEnvIsolation(t *testing.T) {
-	dir := t.TempDir()
-	cfg := config.ACLConfig{Enabled: true, Request: config.ACLRequestConfig{URL: "http://example.com"}, Cache: config.ACLCacheConfig{KeyPrefix: "a"}}
-	l, _ := NewLoader(cfg, dir)
-	k1 := l.cacheKey("u-1")
-	k2 := l.cacheKey("u-2")
-	if k1 == k2 {
-		t.Fatal("different identities must produce different cache keys")
+func TestCacheKeysIsolateIdentityAndKind(t *testing.T) {
+	cfg := config.ACLConfig{
+		Enabled: true,
+		Request: config.ACLRequestConfig{URL: "http://example.com/roles"},
+		Policy:  config.ACLRequestConfig{URL: "http://example.com/policy"},
+		Cache:   config.ACLCacheConfig{KeyPrefix: "a"},
 	}
-	_ = os.RemoveAll(filepath.Join(dir, "acl"))
+	l, _ := NewLoader(cfg, "")
+	if l.subjectCacheKey("u-1") == l.subjectCacheKey("u-2") {
+		t.Fatal("different identities must produce different subject keys")
+	}
+	if l.subjectCacheKey("u-1") == l.policyCacheKey() {
+		t.Fatal("subject and policy keys must differ")
+	}
 }

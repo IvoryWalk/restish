@@ -134,7 +134,7 @@ type CLI struct {
 	projectConfig           *projectConfigState
 
 	aclLoader              *acl.Loader
-	aclVis                 *acl.Visibility
+	aclRes                 *acl.Resolution
 	aclStale               bool
 	aclErr                 error
 	aclIdentity            string
@@ -695,10 +695,10 @@ func (c *CLI) Run(args []string) error {
 	startupProfile := argScan.ProfileName
 	var promotedAPICmd *cobra.Command
 	for _, apiName := range c.generatedAPINamesForScan(argScan, cfg) {
-		if !c.aclAllowsAPI(apiName) {
+		apiCfg := cfg.APIs[apiName]
+		if !c.aclAllowsAPI(apiName, apiCfg) {
 			continue
 		}
-		apiCfg := cfg.APIs[apiName]
 		opOpts := spec.OperationOptions{
 			BaseURL:         effectiveProfileBaseURL(apiCfg, startupProfile),
 			OperationBase:   effectiveOperationBase(apiCfg, startupProfile),
@@ -979,7 +979,7 @@ func (c *CLI) refreshStaleGeneratedMetadataForCommand(ctx context.Context, scan 
 	if apiCfg == nil {
 		return
 	}
-	if !c.aclAllowsAPI(scan.FirstCommand) {
+	if !c.aclAllowsAPI(scan.FirstCommand, apiCfg) {
 		return
 	}
 	opts := spec.OperationOptions{
@@ -1103,11 +1103,8 @@ func (c *CLI) addAPIShortNameCommands(root *cobra.Command, cfg *config.Config) {
 	sort.Strings(names)
 
 	for _, apiName := range names {
-		if !c.aclAllowsAPI(apiName) {
-			continue
-		}
 		apiCfg := cfg.APIs[apiName]
-		if apiCfg == nil || c.isPromotedAPI(apiName) || isBuiltinCommandName(apiName) || rootHasCommand(root, apiName) {
+		if apiCfg == nil || !c.aclAllowsAPI(apiName, apiCfg) || c.isPromotedAPI(apiName) || isBuiltinCommandName(apiName) || rootHasCommand(root, apiName) {
 			continue
 		}
 		apiName := apiName
