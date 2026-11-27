@@ -92,6 +92,28 @@ func TestResolutionAllowsPerm(t *testing.T) {
 	}
 }
 
+func TestResolutionWildcards(t *testing.T) {
+	policy := &Policy{RolePerms: map[string]map[string]bool{
+		"admin":  {"*": true},
+		"domain": {"trade-cost:*": true},
+	}}
+	admin := BuildResolution(&Subject{Roles: []string{"admin"}}, policy)
+	if !admin.AllowsPerm("anything:at:all") {
+		t.Fatal("admin * wildcard should grant everything")
+	}
+	if admin.AllowsPerm("") {
+		t.Fatal("empty perm must still be denied")
+	}
+
+	domain := BuildResolution(&Subject{Roles: []string{"domain"}}, policy)
+	if !domain.AllowsPerm("trade-cost:order:read") {
+		t.Fatal("trade-cost:* wildcard should grant any perm under trade-cost")
+	}
+	if domain.AllowsPerm("warehouse:stock:read") {
+		t.Fatal("trade-cost:* wildcard must not grant other domains")
+	}
+}
+
 func twoEndpoints(t *testing.T) (rolesURL, policyURL string) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/roles", func(w http.ResponseWriter, r *http.Request) {

@@ -104,7 +104,11 @@ func (c *CLI) prepareRequest(
 		}
 		rawURL = rewritten
 	}
-	if err := c.aclEnforce(apiName, method, nil); err != nil {
+	reqPath := ""
+	if u, err := url.Parse(rawURL); err == nil {
+		reqPath = u.Path
+	}
+	if err := c.aclEnforce(apiName, method, reqPath, nil); err != nil {
 		return nil, err
 	}
 	opts, err = c.resolveTLSSigner(opts)

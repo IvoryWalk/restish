@@ -14,6 +14,7 @@ package acl
 
 import (
 	"errors"
+	"strings"
 	"time"
 )
 
@@ -78,12 +79,17 @@ type Resolution struct {
 	Subject *Subject `json:"-"`
 	Policy  *Policy  `json:"-"`
 
-	// perms is the union of the subject's roles' permission points, computed
-	// once when the resolution is built.
+	// perms is the union of the subject's roles' exact permission points,
+	// computed once when the resolution is built.
 	perms map[string]bool
+	// all is true when a role grants the "*" wildcard.
+	all bool
+	// prefixes holds wildcard prefixes ending in "*" (the trailing "*" removed),
+	// e.g. "trade-cost:*" becomes "trade-cost:" and matches any perm under it.
+	prefixes []string
 }
 
-// Perms returns the resolved permission-point set for the subject.
+// Perms returns the resolved exact permission-point set for the subject.
 func (r *Resolution) Perms() map[string]bool {
 	if r == nil {
 		return nil
@@ -92,12 +98,24 @@ func (r *Resolution) Perms() map[string]bool {
 }
 
 // AllowsPerm reports whether the subject is granted the permission point.
-// An empty perm is never granted (deny-by-default).
+// An empty perm is never granted (deny-by-default). It supports "*" (all) and
+// prefix wildcards such as "trade-cost:*".
 func (r *Resolution) AllowsPerm(perm string) bool {
-	if perm == "" || r == nil || r.perms == nil {
+	if perm == "" || r == nil {
 		return false
 	}
-	return r.perms[perm]
+	if r.all {
+		return true
+	}
+	if r.perms[perm] {
+		return true
+	}
+	for _, p := range r.prefixes {
+		if strings.HasPrefix(perm, p) {
+			return true
+		}
+	}
+	return false
 }
 
 // BuildResolution joins a subject with a policy and resolves the perm set.
@@ -107,7 +125,14 @@ func BuildResolution(subject *Subject, policy *Policy) *Resolution {
 		r.perms = map[string]bool{}
 		for _, role := range subject.Roles {
 			for perm := range policy.RolePerms[role] {
-				r.perms[perm] = true
+				switch {
+				case perm == "*":
+					r.all = true
+				case strings.HasSuffix(perm, "*"):
+					r.prefixes = append(r.prefixes, strings.TrimSuffix(perm, "*"))
+				default:
+					r.perms[perm] = true
+				}
 			}
 		}
 	}

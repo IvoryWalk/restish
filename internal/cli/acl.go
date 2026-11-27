@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -153,9 +154,9 @@ func (c *CLI) filterACLOperations(ops []spec.Operation) []spec.Operation {
 }
 
 // aclEnforce gates an outbound request before it is sent. op may be nil for
-// generic/raw-URL requests (API-level enforcement). method determines the
-// read/write fail semantics.
-func (c *CLI) aclEnforce(apiName, method string, op *spec.Operation) error {
+// generic/raw-URL requests, in which case the operation is resolved from the
+// request path. method determines the read/write fail semantics.
+func (c *CLI) aclEnforce(apiName, method, path string, op *spec.Operation) error {
 	if !c.aclEnabled() || !c.cfg.ACL.ACLEnforcementEnabled() {
 		return nil
 	}
@@ -199,6 +200,15 @@ func (c *CLI) aclEnforce(apiName, method string, op *spec.Operation) error {
 		return nil
 	}
 
+	// Generic/raw-URL path: resolve the operation from the spec and enforce its
+	// perm when a match exists; otherwise fall back to API-level visibility.
+	if perm, ok := c.aclOperationPerm(apiName, method, path); ok {
+		if !c.aclAllowsPerm(perm) {
+			return c.aclDenyError(apiName)
+		}
+		return nil
+	}
+
 	apiCfg := c.cfg.APIs[apiName]
 	if !c.aclAllowsAPI(apiName, apiCfg) {
 		return c.aclDenyError(apiName)
@@ -206,9 +216,63 @@ func (c *CLI) aclEnforce(apiName, method string, op *spec.Operation) error {
 	return nil
 }
 
+// aclOperationPerm resolves the permission point of an operation matching the
+// request method and path. It reports false when no operation matches.
+func (c *CLI) aclOperationPerm(apiName, method, path string) (string, bool) {
+	apiCfg := c.cfg.APIs[apiName]
+	set, _, ok := c.cachedOperationSetStatusForAPI(apiName, apiCfg, "default")
+	if !ok {
+		return "", false
+	}
+	basePath := aclBasePath(apiCfg, "default")
+	for _, op := range set.Operations {
+		if !strings.EqualFold(op.Method, method) {
+			continue
+		}
+		if matchOperationPath(joinACLPath(basePath, op.Path), path) {
+			return op.Perm, true
+		}
+	}
+	return "", false
+}
+
+// aclBasePath returns the path portion of an API's effective base URL.
+func aclBasePath(apiCfg *config.APIConfig, profileName string) string {
+	base := effectiveProfileBaseURL(apiCfg, profileName)
+	if u, err := url.Parse(base); err == nil {
+		return u.Path
+	}
+	return ""
+}
+
+// joinACLPath joins a base URL path prefix with an operation path template.
+func joinACLPath(base, op string) string {
+	return strings.TrimRight(base, "/") + "/" + strings.TrimLeft(op, "/")
+}
+
+// matchOperationPath reports whether an actual request path matches an OpenAPI
+// path template such as "/orders/{id}" (equal segment count, template params
+// match any single segment).
+func matchOperationPath(template, actual string) bool {
+	t := strings.Split(strings.Trim(template, "/"), "/")
+	a := strings.Split(strings.Trim(actual, "/"), "/")
+	if len(t) != len(a) {
+		return false
+	}
+	for i := range t {
+		if strings.HasPrefix(t[i], "{") && strings.HasSuffix(t[i], "}") {
+			continue
+		}
+		if t[i] != a[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // enforceACLOperation gates a generated command using its precise perm.
 func (c *CLI) enforceACLOperation(apiName string, op spec.Operation) error {
-	return c.aclEnforce(apiName, op.Method, &op)
+	return c.aclEnforce(apiName, op.Method, op.Path, &op)
 }
 
 func (c *CLI) aclDenyError(apiName string) error {
