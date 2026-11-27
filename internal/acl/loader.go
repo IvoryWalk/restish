@@ -91,7 +91,7 @@ func (l *Loader) requestTimeout() time.Duration {
 	return durationOrDefault(l.cfg.Request.Timeout, 2*time.Second)
 }
 
-func (l *Loader) ttl() time.Duration { return durationOrDefault(l.cfg.Cache.TTL, 60*time.Second) }
+func (l *Loader) ttl() time.Duration { return durationOrDefault(l.cfg.Cache.TTL, 2*time.Minute) }
 func (l *Loader) policyTTL() time.Duration {
 	return durationOrDefault(l.cfg.Cache.PolicyTTL, 5*time.Minute)
 }
@@ -359,7 +359,7 @@ type policyResponse struct {
 
 func (l *Loader) fetchSubject(ctx context.Context, identity string) (*Subject, time.Time, error) {
 	var resp subjectResponse
-	expiresAt, err := l.doRequest(ctx, l.cfg.Request, identity, &resp)
+	expiresAt, err := l.doRequest(ctx, l.cfg.Request, identity, &resp, l.ttl())
 	if err != nil {
 		return nil, time.Time{}, err
 	}
@@ -370,7 +370,7 @@ func (l *Loader) fetchSubject(ctx context.Context, identity string) (*Subject, t
 
 func (l *Loader) fetchPolicy(ctx context.Context) (*Policy, time.Time, error) {
 	var resp policyResponse
-	expiresAt, err := l.doRequest(ctx, l.cfg.Policy, "", &resp)
+	expiresAt, err := l.doRequest(ctx, l.cfg.Policy, "", &resp, l.policyTTL())
 	if err != nil {
 		return nil, time.Time{}, err
 	}
@@ -384,7 +384,7 @@ func (l *Loader) fetchPolicy(ctx context.Context) (*Policy, time.Time, error) {
 
 // doRequest builds and executes one ACL endpoint request, interpolating env
 // placeholders, and decodes the JSON response into out.
-func (l *Loader) doRequest(ctx context.Context, reqCfg config.ACLRequestConfig, identity string, out any) (time.Time, error) {
+func (l *Loader) doRequest(ctx context.Context, reqCfg config.ACLRequestConfig, identity string, out any, defaultTTL time.Duration) (time.Time, error) {
 	rawURL, err := Expand(reqCfg.URL, l.lookup, identity, l.cfg.MissingEnv)
 	if err != nil {
 		return time.Time{}, err
@@ -445,7 +445,7 @@ func (l *Loader) doRequest(ctx context.Context, reqCfg config.ACLRequestConfig, 
 	}
 
 	now := l.now()
-	expiresAt := now.Add(l.ttl())
+	expiresAt := now.Add(defaultTTL)
 	if raw := aclResponseExpiresAt(out); raw != "" {
 		if t, err := time.Parse(time.RFC3339, raw); err == nil && t.After(now) {
 			expiresAt = t
