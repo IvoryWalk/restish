@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"os"
 	"sort"
 	"strings"
 	"time"
@@ -41,7 +42,7 @@ func (c *CLI) initACL(ctx context.Context) {
 		return
 	}
 
-	loader, err := acl.NewLoader(c.cfg.ACL, c.cacheDir())
+	loader, err := acl.NewLoader(c.cfg.ACL, c.aclCacheDir())
 	if err != nil {
 		c.aclErr = err
 		return
@@ -77,6 +78,48 @@ func (c *CLI) initACL(ctx context.Context) {
 	if res.Res != nil && res.Res.Subject != nil {
 		c.aclFetchedAt = res.Res.Subject.FetchedAt
 	}
+}
+
+// aclCacheDir resolves the on-disk cache directory for ACL results. Priority:
+//
+//  1. acl.cache.dir (supports ${VAR} interpolation, e.g. "${TMPDIR}")
+//  2. /tmp/sh-cache-{identity} — a per-user temp-like directory so each
+//     request's cache is isolated by identity
+func (c *CLI) aclCacheDir() string {
+	if c.cfg != nil {
+		if dir := strings.TrimSpace(c.cfg.ACL.Cache.Dir); dir != "" {
+			if expanded, err := acl.Expand(dir, os.LookupEnv, "", c.cfg.ACL.MissingEnv); err == nil {
+				if expanded = strings.TrimSpace(expanded); expanded != "" {
+					return expanded
+				}
+			}
+		}
+	}
+	return "/tmp/sh-cache-" + c.aclCacheIdentity()
+}
+
+// aclCacheIdentity returns the resolved identity used for the default cache
+// directory name, sanitized for use as a single path segment. Empty identities
+// fall back to "anonymous".
+func (c *CLI) aclCacheIdentity() string {
+	identity := "anonymous"
+	if c.cfg != nil {
+		if resolved, err := acl.Expand(c.cfg.ACL.Identity, os.LookupEnv, "", c.cfg.ACL.MissingEnv); err == nil {
+			if v := strings.TrimSpace(resolved); v != "" {
+				identity = v
+			}
+		}
+	}
+	var b strings.Builder
+	for _, r := range identity {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '.', r == '_', r == '-':
+			b.WriteRune(r)
+		default:
+			b.WriteRune('_')
+		}
+	}
+	return b.String()
 }
 
 // aclVisibilityFailOpen reports whether visibility should fail open when the

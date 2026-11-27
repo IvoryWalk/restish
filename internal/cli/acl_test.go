@@ -66,6 +66,43 @@ func TestACLEnabledRequiresBothEndpoints(t *testing.T) {
 	}
 }
 
+func TestACLCacheDirPrecedence(t *testing.T) {
+	// 1. explicit acl.cache.dir wins, with ${VAR} interpolation
+	t.Setenv("ACL_CACHE_DIR", "/tmp/acl-explicit")
+	cfg := enabledACLCfg()
+	cfg.Cache.Dir = "${ACL_CACHE_DIR}"
+	c := aclTestCLI(cfg)
+	if got := c.aclCacheDir(); got != "/tmp/acl-explicit" {
+		t.Fatalf("explicit dir should win, got %q", got)
+	}
+
+	// 2. ${TMPDIR} interpolation inside the explicit dir
+	t.Setenv("TMPDIR", "/tmp/sandbox/run-1/tmp")
+	cfg2 := enabledACLCfg()
+	cfg2.Cache.Dir = "${TMPDIR}/restish-acl"
+	c2 := aclTestCLI(cfg2)
+	if got := c2.aclCacheDir(); got != "/tmp/sandbox/run-1/tmp/restish-acl" {
+		t.Fatalf("${TMPDIR} interpolation failed, got %q", got)
+	}
+
+	// 3. no explicit dir → /tmp/sh-cache-{identity}
+	cfg3 := enabledACLCfg()
+	cfg3.Identity = "${UCID}"
+	t.Setenv("UCID", "u-123")
+	c3 := aclTestCLI(cfg3)
+	if got := c3.aclCacheDir(); got != "/tmp/sh-cache-u-123" {
+		t.Fatalf("default should be /tmp/sh-cache-{identity}, got %q", got)
+	}
+
+	// 4. empty identity → /tmp/sh-cache-anonymous
+	cfg4 := enabledACLCfg()
+	t.Setenv("UCID", "")
+	c4 := aclTestCLI(cfg4)
+	if got := c4.aclCacheDir(); got != "/tmp/sh-cache-anonymous" {
+		t.Fatalf("empty identity should default to anonymous, got %q", got)
+	}
+}
+
 func TestACLAllowsPermUnmarkedDefaultAllow(t *testing.T) {
 	c := aclTestCLI(enabledACLCfg())
 	c.aclRes = traderResolution()
