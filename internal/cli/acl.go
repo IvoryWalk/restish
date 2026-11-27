@@ -54,18 +54,21 @@ func (c *CLI) initACL(ctx context.Context) {
 		c.aclErr = err
 		return
 	}
+	c.aclIdentity = identity
 	if identity == "" {
 		if c.cfg.ACL.IdentityRequired {
 			c.aclErr = fmt.Errorf("acl.identity resolved to an empty value")
 			return
 		}
 		if c.cfg.ACL.Visibility.AnonymousMode == acl.FailClosed {
-			c.aclIdentity = identity
 			c.aclDenyAll = true
 			return
 		}
+		// Anonymous mode is open: fail-open without contacting the ACL
+		// endpoints (there is no identity to query). aclRes stays nil, which
+		// fail-opens visibility everywhere per aclVisibilityFailOpen.
+		return
 	}
-	c.aclIdentity = identity
 
 	res := loader.Load(ctx, identity)
 	c.aclRes = res.Res

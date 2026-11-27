@@ -172,6 +172,33 @@ func TestACLEnforceUnmatchedURL(t *testing.T) {
 	}
 }
 
+func TestACLAnonymousOpenFailOpen(t *testing.T) {
+	// Anonymous mode open: initACL skips the ACL RPC for an empty identity and
+	// leaves aclRes=nil, aclErr=nil, aclDenyAll=false. Visibility must fail
+	// open (marked perms visible), while unmarked perms stay denied.
+	c := aclTestCLI(enabledACLCfg())
+	c.aclRes = nil
+	c.aclErr = nil
+	c.aclDenyAll = false
+	if !c.aclAllowsPerm("trade-cost:order:read") {
+		t.Fatal("anonymous open should fail-open marked perms")
+	}
+	if c.aclAllowsPerm("") {
+		t.Fatal("empty perm must stay denied (deny-by-default) even when anonymous-open")
+	}
+}
+
+func TestACLAnonymousClosedDenyAll(t *testing.T) {
+	c := aclTestCLI(enabledACLCfg())
+	c.aclDenyAll = true
+	if c.aclAllowsPerm("trade-cost:order:read") {
+		t.Fatal("anonymous closed should deny all perms")
+	}
+	if err := c.aclEnforce("svc", "POST", "", nil); err == nil {
+		t.Fatal("anonymous closed should deny writes")
+	}
+}
+
 func TestMatchOperationPath(t *testing.T) {
 	cases := []struct {
 		tmpl, actual string
