@@ -81,6 +81,10 @@ type ACLCacheConfig struct {
 type ACLVisibilityConfig struct {
 	FailMode      string `json:"fail_mode,omitempty"`
 	AnonymousMode string `json:"anonymous_mode,omitempty"`
+	// Unmarked controls operations whose OpenAPI spec has no x-perm marker.
+	// "allow" (default) keeps them visible to everyone; "deny" hides them
+	// (deny-by-default).
+	Unmarked string `json:"unmarked,omitempty"`
 }
 
 // ACLEnforcementConfig controls outbound-request gating.
@@ -123,6 +127,12 @@ func (c ACLConfig) ACLOmitEmpty() bool {
 	return boolDefault(c.OmitEmpty, true)
 }
 
+// ACLUnmarkedAllowed reports whether operations without an x-perm marker are
+// visible. The default is true (unmarked operations are visible).
+func (c ACLConfig) ACLUnmarkedAllowed() bool {
+	return c.Visibility.Unmarked != aclDeny
+}
+
 // ACLDenyManagementByDefault reports the default management-command policy.
 func (c ACLConfig) ACLDenyManagementByDefault() bool {
 	return boolDefault(c.Management.DenyByDefault, true)
@@ -158,6 +168,9 @@ func ValidateACL(acl *ACLConfig) error {
 	}
 	if err := validateACLMode("acl.visibility.anonymous_mode", acl.Visibility.AnonymousMode, true); err != nil {
 		return err
+	}
+	if acl.Visibility.Unmarked != "" && acl.Visibility.Unmarked != aclAllow && acl.Visibility.Unmarked != aclDeny {
+		return fmt.Errorf("acl.visibility.unmarked must be %q or %q", aclAllow, aclDeny)
 	}
 	if err := validateACLMode("acl.enforcement.fail_mode", acl.Enforcement.FailMode, true); err != nil {
 		return err

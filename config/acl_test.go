@@ -75,6 +75,22 @@ func TestValidateACLBadFailMode(t *testing.T) {
 	}
 }
 
+func TestValidateACLBadUnmarked(t *testing.T) {
+	bad := ACLConfig{
+		Enabled:    true,
+		Request:    ACLRequestConfig{URL: "https://policy.example.com/v"},
+		Visibility: ACLVisibilityConfig{Unmarked: "bogus"},
+	}
+	if err := ValidateACL(&bad); err == nil {
+		t.Fatal("bad unmarked should be rejected")
+	}
+	ok := bad
+	ok.Visibility.Unmarked = "deny"
+	if err := ValidateACL(&ok); err != nil {
+		t.Fatalf("unmarked=deny should pass: %v", err)
+	}
+}
+
 func TestValidateACLPolicyEndpoint(t *testing.T) {
 	ok := ACLConfig{
 		Enabled: true,
@@ -115,6 +131,13 @@ func TestACLDefaults(t *testing.T) {
 	}
 	if !c.ACLEnforcementEnabled() {
 		t.Fatal("enforcement should default enabled")
+	}
+	if !c.ACLUnmarkedAllowed() {
+		t.Fatal("unmarked should default allow")
+	}
+	c.Visibility.Unmarked = "deny"
+	if c.ACLUnmarkedAllowed() {
+		t.Fatal("unmarked=deny should flip ACLUnmarkedAllowed to false")
 	}
 	off := false
 	c.Enforcement.Enabled = &off

@@ -86,13 +86,14 @@ func (c *CLI) aclVisibilityFailOpen() bool {
 }
 
 // aclAllowsPerm reports whether the subject is granted a permission point.
-// An empty perm is never granted (deny-by-default for unmarked operations).
+// An empty perm (unmarked operation) follows the visibility.unmarked policy,
+// which defaults to allow.
 func (c *CLI) aclAllowsPerm(perm string) bool {
 	if !c.aclEnabled() {
 		return true
 	}
 	if perm == "" {
-		return false
+		return c.cfg.ACL.ACLUnmarkedAllowed()
 	}
 	if c.aclDenyAll {
 		return false
@@ -120,36 +121,25 @@ func (c *CLI) aclAllowsAPI(apiName string, apiCfg *config.APIConfig) bool {
 		return false
 	}
 	for _, op := range set.Operations {
-		if op.Perm != "" && c.aclRes.AllowsPerm(op.Perm) {
+		if c.aclAllowsPerm(op.Perm) {
 			return true
 		}
 	}
 	return false
 }
 
-// filterACLOperations returns the operations whose perm is granted. Operations
-// without a perm are dropped (deny-by-default).
+// filterACLOperations returns the operations that are visible to the subject.
+// Unmarked operations follow the visibility.unmarked policy (default allow).
 func (c *CLI) filterACLOperations(ops []spec.Operation) []spec.Operation {
 	if !c.aclEnabled() {
 		return ops
 	}
-	if c.aclErr != nil || c.aclRes == nil {
-		if c.aclVisibilityFailOpen() {
-			// Fail-open keeps marked operations but still drops unmarked ones
-			// (deny-by-default is independent of ACL availability).
-			out := make([]spec.Operation, 0, len(ops))
-			for _, op := range ops {
-				if op.Perm != "" {
-					out = append(out, op)
-				}
-			}
-			return out
-		}
+	if (c.aclErr != nil || c.aclRes == nil) && !c.aclVisibilityFailOpen() {
 		return nil
 	}
 	out := make([]spec.Operation, 0, len(ops))
 	for _, op := range ops {
-		if c.aclRes.AllowsPerm(op.Perm) {
+		if c.aclAllowsPerm(op.Perm) {
 			out = append(out, op)
 		}
 	}

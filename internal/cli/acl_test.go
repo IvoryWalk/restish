@@ -66,11 +66,11 @@ func TestACLEnabledRequiresBothEndpoints(t *testing.T) {
 	}
 }
 
-func TestACLAllowsPermDenyByDefault(t *testing.T) {
+func TestACLAllowsPermUnmarkedDefaultAllow(t *testing.T) {
 	c := aclTestCLI(enabledACLCfg())
 	c.aclRes = traderResolution()
-	if c.aclAllowsPerm("") {
-		t.Fatal("empty perm must be denied (deny-by-default)")
+	if !c.aclAllowsPerm("") {
+		t.Fatal("unmarked perm should be allowed by default (visibility.unmarked=allow)")
 	}
 	if !c.aclAllowsPerm("trade-cost:order:read") {
 		t.Fatal("granted perm should be allowed")
@@ -80,14 +80,24 @@ func TestACLAllowsPermDenyByDefault(t *testing.T) {
 	}
 }
 
+func TestACLAllowsPermUnmarkedDeny(t *testing.T) {
+	cfg := enabledACLCfg()
+	cfg.Visibility.Unmarked = "deny"
+	c := aclTestCLI(cfg)
+	c.aclRes = traderResolution()
+	if c.aclAllowsPerm("") {
+		t.Fatal("unmarked perm should be denied when visibility.unmarked=deny")
+	}
+}
+
 func TestACLAllowsPermFailOpen(t *testing.T) {
 	c := aclTestCLI(enabledACLCfg())
 	c.aclErr = acl.ErrUnavailable
 	if !c.aclAllowsPerm("trade-cost:order:read") {
 		t.Fatal("marked perm should fail open on error")
 	}
-	if c.aclAllowsPerm("") {
-		t.Fatal("empty perm must stay denied even on fail-open")
+	if !c.aclAllowsPerm("") {
+		t.Fatal("unmarked perm should stay allowed on fail-open (visibility.unmarked=allow)")
 	}
 }
 
@@ -100,8 +110,24 @@ func TestFilterACLOperations(t *testing.T) {
 	c := aclTestCLI(enabledACLCfg())
 	c.aclRes = traderResolution()
 	got := c.filterACLOperations(ops)
+	// unmarked is visible by default; deleteOrder (ungranted write) is dropped.
+	if len(got) != 2 || got[0].ID != "getOrder" || got[1].ID != "unmarked" {
+		t.Fatalf("filtered = %+v, want getOrder + unmarked", got)
+	}
+}
+
+func TestFilterACLOperationsUnmarkedDeny(t *testing.T) {
+	ops := []spec.Operation{
+		{ID: "getOrder", Perm: "trade-cost:order:read"},
+		{ID: "unmarked", Perm: ""},
+	}
+	cfg := enabledACLCfg()
+	cfg.Visibility.Unmarked = "deny"
+	c := aclTestCLI(cfg)
+	c.aclRes = traderResolution()
+	got := c.filterACLOperations(ops)
 	if len(got) != 1 || got[0].ID != "getOrder" {
-		t.Fatalf("filtered = %+v, want only getOrder", got)
+		t.Fatalf("unmarked=deny should drop unmarked ops: %+v", got)
 	}
 }
 
@@ -113,8 +139,8 @@ func TestFilterACLOperationsFailOpenKeepsMarked(t *testing.T) {
 	c := aclTestCLI(enabledACLCfg())
 	c.aclErr = acl.ErrUnavailable
 	got := c.filterACLOperations(ops)
-	if len(got) != 1 || got[0].ID != "getOrder" {
-		t.Fatalf("fail-open should keep marked ops but drop unmarked: %+v", got)
+	if len(got) != 2 {
+		t.Fatalf("fail-open should keep marked and unmarked ops: %+v", got)
 	}
 }
 
@@ -141,8 +167,8 @@ func TestACLEnforceOperationGranularity(t *testing.T) {
 		t.Fatalf("allowed perm should pass: %v", err)
 	}
 	unmarked := spec.Operation{ID: "unmarked", Perm: "", Method: "GET"}
-	if err := c.aclEnforce("trade-cost", "GET", "", &unmarked); err == nil {
-		t.Fatal("unmarked operation must be denied (deny-by-default)")
+	if err := c.aclEnforce("trade-cost", "GET", "", &unmarked); err != nil {
+		t.Fatalf("unmarked operation should be allowed by default: %v", err)
 	}
 }
 
@@ -175,7 +201,7 @@ func TestACLEnforceUnmatchedURL(t *testing.T) {
 func TestACLAnonymousOpenFailOpen(t *testing.T) {
 	// Anonymous mode open: initACL skips the ACL RPC for an empty identity and
 	// leaves aclRes=nil, aclErr=nil, aclDenyAll=false. Visibility must fail
-	// open (marked perms visible), while unmarked perms stay denied.
+	// open (marked and unmarked perms visible).
 	c := aclTestCLI(enabledACLCfg())
 	c.aclRes = nil
 	c.aclErr = nil
@@ -183,8 +209,8 @@ func TestACLAnonymousOpenFailOpen(t *testing.T) {
 	if !c.aclAllowsPerm("trade-cost:order:read") {
 		t.Fatal("anonymous open should fail-open marked perms")
 	}
-	if c.aclAllowsPerm("") {
-		t.Fatal("empty perm must stay denied (deny-by-default) even when anonymous-open")
+	if !c.aclAllowsPerm("") {
+		t.Fatal("unmarked perm should be allowed when anonymous-open")
 	}
 }
 
