@@ -30,7 +30,10 @@ func (c *CLI) aclEnabled() bool {
 }
 
 // initACL resolves the identity and loads the joined resolution (fail-open).
-func (c *CLI) initACL(ctx context.Context) {
+// The active profile selects per-environment ACL endpoint overrides when
+// acl.profiles.<name> is configured; otherwise the top-level request/policy
+// are used.
+func (c *CLI) initACL(ctx context.Context, profileName string) {
 	c.aclLoader = nil
 	c.aclRes = nil
 	c.aclStale = false
@@ -41,6 +44,11 @@ func (c *CLI) initACL(ctx context.Context) {
 	if !c.aclEnabled() {
 		return
 	}
+
+	// Apply the profile-specific endpoints (computed before overwriting so the
+	// top-level Request/Policy remain the fallback for other code paths).
+	c.cfg.ACL.Request = c.cfg.ACL.EffectiveRequest(profileName)
+	c.cfg.ACL.Policy = c.cfg.ACL.EffectivePolicy(profileName)
 
 	loader, err := acl.NewLoader(c.cfg.ACL, c.aclCacheDir())
 	if err != nil {

@@ -648,7 +648,7 @@ func (c *CLI) Run(args []string) error {
 
 	// Resolve per-user visibility before building the command tree. Fail-open
 	// so an unavailable ACL never prevents the CLI from starting.
-	c.initACL(ctx)
+	c.initACL(ctx, argScan.ProfileName)
 
 	// Discover hook plugins at startup; warn about broken plugins so users
 	// know their plugin is not active rather than silently ignoring it.

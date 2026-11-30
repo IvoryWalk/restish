@@ -158,3 +158,51 @@ func TestACLDefaults(t *testing.T) {
 		t.Fatal("enforcement should honor explicit false")
 	}
 }
+
+func TestACLEffectiveRequestProfile(t *testing.T) {
+	global := ACLRequestConfig{URL: "https://iam.example.com/roles"}
+	prod := ACLRequestConfig{URL: "https://iam.prod.example.com/roles"}
+	c := ACLConfig{
+		Request:  global,
+		Profiles: map[string]*ACLProfileConfig{"prod": {Request: prod}},
+	}
+	if got := c.EffectiveRequest("prod").URL; got != prod.URL {
+		t.Fatalf("prod profile should override, got %q", got)
+	}
+	if got := c.EffectiveRequest("staging").URL; got != global.URL {
+		t.Fatalf("absent profile should fall back to global, got %q", got)
+	}
+	if got := c.EffectiveRequest("").URL; got != global.URL {
+		t.Fatalf("empty profile should fall back to global, got %q", got)
+	}
+}
+
+func TestACLEffectivePolicyProfileEmptyURL(t *testing.T) {
+	global := ACLRequestConfig{URL: "https://iam.example.com/policy"}
+	c := ACLConfig{
+		Policy:   global,
+		Profiles: map[string]*ACLProfileConfig{"prod": {}}, // empty URL
+	}
+	if got := c.EffectivePolicy("prod").URL; got != global.URL {
+		t.Fatalf("empty profile URL should fall back to global, got %q", got)
+	}
+}
+
+func TestValidateACLProfileEndpoint(t *testing.T) {
+	ok := ACLConfig{
+		Enabled: true,
+		Request: ACLRequestConfig{URL: "https://iam.example.com/roles"},
+		Policy:  ACLRequestConfig{URL: "https://iam.example.com/policy"},
+		Profiles: map[string]*ACLProfileConfig{
+			"prod": {Request: ACLRequestConfig{URL: "https://iam.prod.example.com/roles"}, Policy: ACLRequestConfig{URL: "https://iam.prod.example.com/policy"}},
+		},
+	}
+	if err := ValidateACL(&ok); err != nil {
+		t.Fatalf("valid profile endpoints should pass: %v", err)
+	}
+	bad := ok
+	bad.Profiles["prod"] = &ACLProfileConfig{Request: ACLRequestConfig{URL: "not-a-url"}}
+	if err := ValidateACL(&bad); err == nil {
+		t.Fatal("bad profile URL should be rejected")
+	}
+}

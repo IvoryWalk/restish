@@ -39,6 +39,13 @@ type ACLConfig struct {
 	// Policy describes the role→perms catalog RPC (shared, TTL-refreshed).
 	Policy ACLRequestConfig `json:"policy,omitempty"`
 
+	// Profiles holds per-environment overrides for the ACL endpoints, keyed by
+	// the profile name selected with -p/--rsh-profile or RSH_PROFILE. The
+	// profile name matches the API profile so business and ACL switch together.
+	// When the active profile is absent (or its URL is empty), the top-level
+	// Request/Policy are used as the fallback.
+	Profiles map[string]*ACLProfileConfig `json:"profiles,omitempty"`
+
 	// Cache controls ACL result caching.
 	Cache ACLCacheConfig `json:"cache,omitempty"`
 
@@ -62,6 +69,13 @@ type ACLRequestConfig struct {
 	Query       map[string]string `json:"query,omitempty"`
 	Body        map[string]any    `json:"body,omitempty"`
 	Timeout     string            `json:"timeout,omitempty"`
+}
+
+// ACLProfileConfig holds the per-environment ACL endpoint overrides for one
+// profile.
+type ACLProfileConfig struct {
+	Request ACLRequestConfig `json:"request,omitempty"`
+	Policy  ACLRequestConfig `json:"policy,omitempty"`
 }
 
 // ACLCacheConfig controls ACL result caching, keyed by the resolved identity.
@@ -131,6 +145,30 @@ func (c ACLConfig) ACLOmitEmpty() bool {
 // visible. The default is true (unmarked operations are visible).
 func (c ACLConfig) ACLUnmarkedAllowed() bool {
 	return c.Visibility.Unmarked != aclDeny
+}
+
+// EffectiveRequest returns the identity→role request config for the active
+// profile, falling back to the top-level Request when the profile is empty,
+// absent, or has no URL.
+func (c ACLConfig) EffectiveRequest(profile string) ACLRequestConfig {
+	if profile != "" {
+		if p := c.Profiles[profile]; p != nil && strings.TrimSpace(p.Request.URL) != "" {
+			return p.Request
+		}
+	}
+	return c.Request
+}
+
+// EffectivePolicy returns the role→perms policy config for the active profile,
+// falling back to the top-level Policy when the profile is empty, absent, or
+// has no URL.
+func (c ACLConfig) EffectivePolicy(profile string) ACLRequestConfig {
+	if profile != "" {
+		if p := c.Profiles[profile]; p != nil && strings.TrimSpace(p.Policy.URL) != "" {
+			return p.Policy
+		}
+	}
+	return c.Policy
 }
 
 // ACLDenyManagementByDefault reports the default management-command policy.
@@ -203,6 +241,17 @@ func ValidateACL(acl *ACLConfig) error {
 	}
 	if err := validateACLEndpoint("acl.policy", acl.Policy); err != nil {
 		return err
+	}
+	for name, prof := range acl.Profiles {
+		if prof == nil {
+			continue
+		}
+		if err := validateACLEndpoint(fmt.Sprintf("acl.profiles.%s.request", name), prof.Request); err != nil {
+			return err
+		}
+		if err := validateACLEndpoint(fmt.Sprintf("acl.profiles.%s.policy", name), prof.Policy); err != nil {
+			return err
+		}
 	}
 	return nil
 }
