@@ -253,3 +253,32 @@ func TestCacheKeysIsolateIdentityAndKind(t *testing.T) {
 		t.Fatal("subject and policy keys must differ")
 	}
 }
+
+func TestCacheKeyIsolatesEnvironmentTemplates(t *testing.T) {
+	cfg := config.ACLConfig{
+		Enabled: true,
+		Request: config.ACLRequestConfig{URL: "${ACL_BASE}/roles"},
+		Policy:  config.ACLRequestConfig{URL: "${ACL_BASE}/policy"},
+		Cache:   config.ACLCacheConfig{KeyPrefix: "a"},
+	}
+	l, _ := NewLoader(cfg, "")
+	l.SetLookup(func(name string) (string, bool) {
+		if name == "ACL_BASE" {
+			return "http://staging.example.com", true
+		}
+		return "", false
+	})
+	stagingKey := l.subjectCacheKey("u-1")
+
+	l.SetLookup(func(name string) (string, bool) {
+		if name == "ACL_BASE" {
+			return "http://prod.example.com", true
+		}
+		return "", false
+	})
+	prodKey := l.subjectCacheKey("u-1")
+
+	if stagingKey == prodKey {
+		t.Fatal("different interpolated endpoints must produce different cache keys")
+	}
+}

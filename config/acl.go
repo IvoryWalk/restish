@@ -211,6 +211,13 @@ func validateACLEndpoint(name string, req ACLRequestConfig) error {
 	if req.URL == "" {
 		return nil
 	}
+	// A URL containing ${VAR} placeholders (e.g. "${ACL_BASE}/roles") cannot
+	// be checked for a host here — the placeholder is only resolved at request
+	// time. Skip the static host check and let the runtime http client validate
+	// the interpolated URL.
+	if strings.Contains(req.URL, "${") {
+		return nil
+	}
 	u, err := url.Parse(req.URL)
 	if err != nil || u.Host == "" {
 		return fmt.Errorf("%s.url must be an absolute URL with a host", name)

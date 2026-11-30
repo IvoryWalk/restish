@@ -232,11 +232,25 @@ func (l *Loader) cacheKeyBase(kind, endpoint, identity string) string {
 }
 
 func (l *Loader) subjectCacheKey(identity string) string {
-	return l.cacheKeyBase(subjectKind, l.cfg.Request.URL, identity)
+	return l.cacheKeyBase(subjectKind, l.interpolatedURL(l.cfg.Request.URL, identity), identity)
 }
 
 func (l *Loader) policyCacheKey() string {
-	return l.cacheKeyBase(policyKind, l.cfg.Policy.URL, "")
+	return l.cacheKeyBase(policyKind, l.interpolatedURL(l.cfg.Policy.URL, ""), "")
+}
+
+// interpolatedURL resolves ${VAR} placeholders in an endpoint URL so the cache
+// key reflects the effective (post-interpolation) endpoint rather than the raw
+// template. This keeps caches isolated across environments when the endpoint
+// is switched via environment variables.
+func (l *Loader) interpolatedURL(raw, identity string) string {
+	if !strings.Contains(raw, "${") {
+		return raw
+	}
+	if expanded, err := Expand(raw, l.lookup, identity, l.cfg.MissingEnv); err == nil && expanded != "" {
+		return expanded
+	}
+	return raw
 }
 
 func (l *Loader) diskPath(kind, key string) string {

@@ -64,6 +64,19 @@ func TestValidateACLBadURL(t *testing.T) {
 	}
 }
 
+func TestValidateACLEndpointWithTemplate(t *testing.T) {
+	// A URL with a ${VAR} placeholder can't be validated for a host statically;
+	// it is interpolated at runtime. It must pass validation.
+	ok := ACLConfig{
+		Enabled: true,
+		Request: ACLRequestConfig{URL: "${ACL_BASE}/roles"},
+		Policy:  ACLRequestConfig{URL: "${ACL_BASE}/policy"},
+	}
+	if err := ValidateACL(&ok); err != nil {
+		t.Fatalf("templated endpoint URL should pass validation: %v", err)
+	}
+}
+
 func TestValidateACLBadFailMode(t *testing.T) {
 	bad := ACLConfig{
 		Enabled:    true,
