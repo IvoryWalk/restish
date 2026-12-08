@@ -23,10 +23,10 @@ const (
 )
 
 const (
-	schemaHelpMaxDepth       = 5
-	schemaHelpMaxProperties  = 20
+	schemaHelpMaxDepth       = 6
+	schemaHelpMaxProperties  = 30
 	schemaHelpMaxErrorGroups = 3
-	schemaHelpMaxExampleCLI  = 150
+	schemaHelpMaxExampleCLI  = 300
 )
 
 type schemaHelpRenderer struct {
