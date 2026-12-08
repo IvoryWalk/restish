@@ -24,7 +24,7 @@ const (
 
 const (
 	schemaHelpMaxDepth       = 6
-	schemaHelpMaxProperties  = 30
+	schemaHelpMaxProperties  = 50
 	schemaHelpMaxErrorGroups = 3
 	schemaHelpMaxExampleCLI  = 300
 )
