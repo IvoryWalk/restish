@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"mime"
+	"os"
 	"reflect"
 	"sort"
 	"strconv"
@@ -23,11 +24,43 @@ const (
 )
 
 const (
-	schemaHelpMaxDepth       = 6
-	schemaHelpMaxProperties  = 50
 	schemaHelpMaxErrorGroups = 3
-	schemaHelpMaxExampleCLI  = 300
 )
+
+// Rendering budgets for --help schema/example snippets. They are variables so
+// that deeply nested APIs can opt into more detail without a rebuild:
+//
+//	RSH_SCHEMA_HELP_DEPTH    max nesting depth (default 8)
+//	RSH_SCHEMA_HELP_PROPS    max properties per object (default 50)
+//	RSH_SCHEMA_HELP_EXAMPLE  max shorthand example length (default 300)
+//
+// Note: help is pre-rendered into the spec cache, so changing these needs a
+// spec cache refresh (`api sync`) to take effect.
+var (
+	schemaHelpMaxDepth      = schemaHelpIntEnv("RSH_SCHEMA_HELP_DEPTH", 8, 1, 32)
+	schemaHelpMaxProperties = schemaHelpIntEnv("RSH_SCHEMA_HELP_PROPS", 50, 1, 1000)
+	schemaHelpMaxExampleCLI = schemaHelpIntEnv("RSH_SCHEMA_HELP_EXAMPLE", 300, 0, 20000)
+)
+
+// schemaHelpIntEnv returns the integer value of the named environment variable
+// clamped to [min, max], falling back to def when unset or unparsable.
+func schemaHelpIntEnv(name string, def, min, max int) int {
+	raw, ok := os.LookupEnv(name)
+	if !ok {
+		return def
+	}
+	v, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil {
+		return def
+	}
+	if v < min {
+		return min
+	}
+	if v > max {
+		return max
+	}
+	return v
+}
 
 type schemaHelpRenderer struct {
 	mode          schemaHelpMode
