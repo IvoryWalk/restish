@@ -424,16 +424,53 @@ func resolveACLCommandPath(root *cobra.Command, args []string) string {
 	return strings.Join(parts, " ")
 }
 
-// addACLCommand registers the read-only "acl status" diagnostic command.
+// addACLCommand registers the read-only "acl" diagnostic command tree.
+//
+// "restish acl" and "restish acl status" both print the resolution status for
+// backward compatibility. "restish acl perms" lists the x-perm marker attached
+// to every registered operation, which is the sole source of permission
+// points used by the ACL layer.
 func (c *CLI) addACLCommand(root *cobra.Command) {
-	root.AddCommand(&cobra.Command{
+	commandName := c.commandNameOrDefault()
+	aclCmd := &cobra.Command{
 		Use:     "acl",
-		Short:   "Show ACL visibility status",
+		Short:   "Show ACL visibility status and permission markers",
+		Long:    "Inspect the ACL resolution for the current identity and the x-perm markers declared by registered OpenAPI operations.",
 		GroupID: rootGroupConfig,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return c.runACLStatus(cmd)
 		},
+	}
+	aclCmd.AddCommand(&cobra.Command{
+		Use:   "status",
+		Short: "Show ACL visibility status",
+		Args:  usageNoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return c.runACLStatus(cmd)
+		},
 	})
+	permsCmd := &cobra.Command{
+		Use:   "perms [api...]",
+		Short: "List x-perm markers for registered API operations",
+		Long: `List the x-perm permission point declared by each operation of the
+registered APIs, together with the generated command name and whether the
+operation is visible to the current identity.
+
+Permission points are static OpenAPI extensions (x-perm) stored in the spec
+cache. This command never calls the ACL roles/policy endpoints and never
+changes configuration. By default only operations visible to the current
+identity are listed; use --all for a full audit including hidden ones.`,
+		Example: fmt.Sprintf(`  %s acl perms
+  %s acl perms customer-skill-hub
+  %s acl perms --all
+  %s acl perms --match order
+  %s acl perms -o json`, commandName, commandName, commandName, commandName, commandName),
+		RunE: c.runACLPerms,
+	}
+	permsCmd.Flags().Bool("all", false, "Include operations hidden by ACL for a full audit")
+	permsCmd.Flags().String("match", "", "Filter by substring in command, operationId, path, or x-perm")
+	aclCmd.AddCommand(permsCmd)
+	root.AddCommand(aclCmd)
 }
 
 func (c *CLI) runACLStatus(cmd *cobra.Command) error {
@@ -490,4 +527,254 @@ func sortedACLKeys(m map[string]bool) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// aclPermRow is the permission-point view of one registered operation. The
+// x_perm value is the raw x-perm extension stored in the spec cache, not a
+// value resolved from the policy service.
+type aclPermRow struct {
+	API         string `json:"api"`
+	Command     string `json:"command"`
+	OperationID string `json:"operation_id,omitempty"`
+	Method      string `json:"method"`
+	Path        string `json:"path"`
+	XPerm       string `json:"x_perm"`
+	Unmarked    bool   `json:"unmarked"`
+	Visible     bool   `json:"visible"`
+	XCLIIgnore  bool   `json:"x_cli_ignore"`
+	XCLIHidden  bool   `json:"x_cli_hidden,omitempty"`
+}
+
+type aclPermsReport struct {
+	Profile        string       `json:"profile"`
+	ACLEnabled     bool         `json:"acl_enabled"`
+	UnmarkedPolicy string       `json:"unmarked_policy"`
+	Total          int          `json:"total"`
+	Visible        int          `json:"visible"`
+	Hidden         int          `json:"hidden"`
+	Marked         int          `json:"marked"`
+	Unmarked       int          `json:"unmarked"`
+	MissingSpec    []string     `json:"missing_spec,omitempty"`
+	Operations     []aclPermRow `json:"operations"`
+}
+
+// runACLPerms lists x-perm markers for registered operations.
+func (c *CLI) runACLPerms(cmd *cobra.Command, args []string) error {
+	jsonOut, err := commandJSONOutputRequested(cmd)
+	if err != nil {
+		return err
+	}
+	showAll, _ := cmd.Flags().GetBool("all")
+	match, _ := cmd.Flags().GetString("match")
+	profile := c.profileFromCmd(cmd)
+
+	names, err := c.aclPermsAPINames(args)
+	if err != nil {
+		return err
+	}
+	rows, missing := c.collectACLPermRows(cmd.Context(), profile, names)
+	rows = filterACLPermRows(rows, match, showAll)
+	report := c.aclPermsReport(profile, rows, missing)
+	if jsonOut {
+		return c.writePrettyJSON(report)
+	}
+	return c.printACLPermsReport(report)
+}
+
+func (c *CLI) aclPermsAPINames(args []string) ([]string, error) {
+	if c.cfg == nil {
+		return nil, nil
+	}
+	if len(args) > 0 {
+		seen := make(map[string]bool, len(args))
+		names := make([]string, 0, len(args))
+		for _, name := range args {
+			if _, ok := c.cfg.APIs[name]; !ok {
+				return nil, fmt.Errorf("api %q is not registered", name)
+			}
+			if !seen[name] {
+				seen[name] = true
+				names = append(names, name)
+			}
+		}
+		sort.Strings(names)
+		return names, nil
+	}
+	names := make([]string, 0, len(c.cfg.APIs))
+	for name := range c.cfg.APIs {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names, nil
+}
+
+// aclAPIVisibleFromSet mirrors aclAllowsAPI without re-reading the spec cache,
+// so listing thousands of operations stays cheap.
+func (c *CLI) aclAPIVisibleFromSet(set spec.OperationSet) bool {
+	if !c.aclEnabled() {
+		return true
+	}
+	if c.aclDenyAll {
+		return false
+	}
+	if c.aclErr != nil || c.aclRes == nil {
+		return c.aclVisibilityFailOpen()
+	}
+	for _, op := range set.Operations {
+		if c.aclAllowsPerm(op.Perm) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *CLI) collectACLPermRows(ctx context.Context, profile string, names []string) ([]aclPermRow, []string) {
+	if profile == "" {
+		profile = "default"
+	}
+	rows := make([]aclPermRow, 0)
+	missing := make([]string, 0)
+	for _, name := range names {
+		apiCfg := c.cfg.APIs[name]
+		set, _, ok := c.cachedOperationSetStatusForAPI(name, apiCfg, profile)
+		if !ok {
+			// A freshly registered API may only have the raw spec cached. Rebuild
+			// the operation metadata from the local spec/source so "acl perms"
+			// works immediately without requiring a separate api sync.
+			if rebuilt, rebuiltOK, err := c.operationSetForAPI(ctx, name, apiCfg, profile, false); err == nil && rebuiltOK {
+				set, ok = rebuilt, true
+			}
+		}
+		if !ok {
+			missing = append(missing, name)
+			continue
+		}
+		base := effectiveOperationBase(apiCfg, profile)
+		apiVisible := c.aclAPIVisibleFromSet(set)
+		for _, op := range set.Operations {
+			rows = append(rows, aclPermRow{
+				API:         name,
+				Command:     operationCommandName(op, base),
+				OperationID: op.ID,
+				Method:      strings.ToUpper(op.Method),
+				Path:        op.Path,
+				XPerm:       op.Perm,
+				Unmarked:    op.Perm == "",
+				Visible:     apiVisible && !op.XCLI.Ignore && c.aclAllowsPerm(op.Perm),
+				XCLIIgnore:  op.XCLI.Ignore,
+				XCLIHidden:  op.XCLI.Hidden,
+			})
+		}
+	}
+	sort.SliceStable(rows, func(i, j int) bool {
+		if rows[i].API != rows[j].API {
+			return rows[i].API < rows[j].API
+		}
+		return rows[i].Command < rows[j].Command
+	})
+	return rows, missing
+}
+
+func filterACLPermRows(rows []aclPermRow, match string, showAll bool) []aclPermRow {
+	match = strings.ToLower(strings.TrimSpace(match))
+	out := make([]aclPermRow, 0, len(rows))
+	for _, r := range rows {
+		if !showAll && !r.Visible {
+			continue
+		}
+		if match != "" && !aclPermRowMatches(r, match) {
+			continue
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+func aclPermRowMatches(r aclPermRow, match string) bool {
+	for _, v := range []string{r.API, r.Command, r.OperationID, r.Path, r.XPerm} {
+		if strings.Contains(strings.ToLower(v), match) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *CLI) aclPermsReport(profile string, rows []aclPermRow, missing []string) aclPermsReport {
+	report := aclPermsReport{
+		Profile:        profile,
+		ACLEnabled:     c.aclEnabled(),
+		UnmarkedPolicy: "allow",
+		Total:          len(rows),
+		MissingSpec:    missing,
+		Operations:     rows,
+	}
+	if c.cfg != nil && !c.cfg.ACL.ACLUnmarkedAllowed() {
+		report.UnmarkedPolicy = "deny"
+	}
+	for _, r := range rows {
+		if r.Visible {
+			report.Visible++
+		} else {
+			report.Hidden++
+		}
+		if r.Unmarked {
+			report.Unmarked++
+		} else {
+			report.Marked++
+		}
+	}
+	return report
+}
+
+func aclPermDisplay(r aclPermRow, policy string) string {
+	if r.Unmarked {
+		return "(unmarked:" + policy + ")"
+	}
+	return r.XPerm
+}
+
+func (c *CLI) printACLPermsReport(report aclPermsReport) error {
+	commandName := c.commandNameOrDefault()
+	if len(report.MissingSpec) > 0 && c.Stderr != nil {
+		fmt.Fprintf(c.Stderr, "* no spec cache for: %s (run \"%s api sync <name>\")\n",
+			strings.Join(report.MissingSpec, ", "), commandName)
+	}
+	if len(report.Operations) == 0 {
+		fmt.Fprintf(c.Stdout, "No operations to show. Try --all, --match, --rsh-profile, or run \"%s api sync <name>\".\n", commandName)
+		return nil
+	}
+	apiW, cmdW, methodW, pathW, permW := 3, 7, 6, 4, 6
+	for _, r := range report.Operations {
+		apiW = max(apiW, len(r.API))
+		cmdW = max(cmdW, len(r.Command))
+		methodW = max(methodW, len(r.Method))
+		pathW = max(pathW, len(r.Path))
+		permW = max(permW, len(aclPermDisplay(r, report.UnmarkedPolicy)))
+	}
+	fmt.Fprintf(c.Stdout, "%-*s  %-*s  %-*s  %-*s  %-*s  %s\n",
+		apiW, "API", cmdW, "COMMAND", methodW, "METHOD", pathW, "PATH", permW, "X-PERM", "VISIBLE")
+	for _, r := range report.Operations {
+		visible := "yes"
+		if !r.Visible {
+			visible = "no"
+		}
+		if r.XCLIHidden {
+			visible += " (hidden)"
+		}
+		fmt.Fprintf(c.Stdout, "%-*s  %-*s  %-*s  %-*s  %-*s  %s\n",
+			apiW, r.API, cmdW, r.Command, methodW, r.Method, pathW, r.Path,
+			permW, aclPermDisplay(r, report.UnmarkedPolicy), visible)
+	}
+	aclState := "disabled"
+	if report.ACLEnabled {
+		aclState = "enabled"
+	}
+	operationWord := "operations"
+	if report.Total == 1 {
+		operationWord = "operation"
+	}
+	fmt.Fprintf(c.Stdout, "\n%d %s (%d visible, %d hidden), %d marked, %d unmarked; profile=%s acl=%s unmarked=%s\n",
+		report.Total, operationWord, report.Visible, report.Hidden, report.Marked, report.Unmarked,
+		report.Profile, aclState, report.UnmarkedPolicy)
+	return nil
 }

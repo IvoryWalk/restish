@@ -308,3 +308,37 @@ func TestACLIsBootstrapConnect(t *testing.T) {
 		t.Fatal("non-connect command must not bootstrap")
 	}
 }
+
+func TestFilterACLPermRows(t *testing.T) {
+	rows := []aclPermRow{
+		{API: "svc", Command: "read-orders", XPerm: "svc:order:read", Visible: true},
+		{API: "svc", Command: "write-orders", XPerm: "svc:order:write", Visible: false},
+		{API: "svc", Command: "get-health", Unmarked: true, Visible: true},
+	}
+	if got := filterACLPermRows(rows, "", false); len(got) != 2 {
+		t.Fatalf("default should hide ACL-denied operations, got %d", len(got))
+	}
+	if got := filterACLPermRows(rows, "", true); len(got) != 3 {
+		t.Fatalf("--all should include ACL-denied operations, got %d", len(got))
+	}
+	if got := filterACLPermRows(rows, "WRITE", true); len(got) != 1 || got[0].Command != "write-orders" {
+		t.Fatalf("--match should be case-insensitive and match x-perm, got %#v", got)
+	}
+}
+
+func TestACLPermsReportUnmarkedPolicy(t *testing.T) {
+	cfg := enabledACLCfg()
+	cfg.Visibility.Unmarked = "deny"
+	c := aclTestCLI(cfg)
+	rows := []aclPermRow{{API: "svc", Command: "get-health", Unmarked: true, Visible: false}}
+	report := c.aclPermsReport("default", rows, nil)
+	if report.UnmarkedPolicy != "deny" {
+		t.Fatalf("unmarked policy = %q, want deny", report.UnmarkedPolicy)
+	}
+	if got := aclPermDisplay(rows[0], report.UnmarkedPolicy); got != "(unmarked:deny)" {
+		t.Fatalf("display = %q", got)
+	}
+	if report.Hidden != 1 || report.Unmarked != 1 {
+		t.Fatalf("unexpected report counts: %#v", report)
+	}
+}
