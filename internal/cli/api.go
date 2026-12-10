@@ -1286,13 +1286,19 @@ func (c *CLI) discoveryRequestOptions(ctx context.Context, apiName string, apiCf
 		UserAgent: "restish/" + Version,
 	}
 	authOpts := baseOpts
+	// Global headers apply to spec_url discovery too; profile headers override.
+	if c.cfg != nil && len(c.cfg.Headers) > 0 {
+		baseOpts.Headers = append([]string(nil), c.cfg.Headers...)
+		authOpts.Headers = append([]string(nil), c.cfg.Headers...)
+	}
 	if apiCfg != nil {
 		if apiCfg.PreserveHeaderCase {
 			authOpts.PreserveHeaderCase = true
 		}
 		prof := profileForName(apiCfg, profileName)
 		if prof != nil {
-			authOpts.Headers = append([]string(nil), prof.Headers...)
+			// Profile headers override global headers of the same name.
+			authOpts.Headers, _ = mergeHeaderOptions(authOpts.Headers, prof.Headers)
 			authOpts.Query = append([]string(nil), prof.Query...)
 		}
 		callbacks := c.authOnRequest(apiName, profileName, prof, authHandlerOptionsFromContext(ctx))

@@ -1853,16 +1853,29 @@ func (c *CLI) applyAPIProfile(rawURL, profileName string, opts request.Options, 
 		if profileName != "default" {
 			return rawURL, match.apiName, opts, fmt.Errorf("profile %q not found for API %q; configured profiles: %s", profileName, match.apiName, profileNames(match.api.Profiles))
 		}
+		// Registered API without explicit profiles: apply global headers with
+		// request-specific headers taking precedence.
+		if c.cfg != nil && len(c.cfg.Headers) > 0 {
+			opts.Headers, err = mergeHeaderOptions(c.cfg.Headers, opts.Headers)
+			if err != nil {
+				return rawURL, match.apiName, opts, err
+			}
+		}
 		callbacks := c.authOnRequest(match.apiName, profileName, nil, authOpts)
 		opts.OnRequest = callbacks.OnRequest
 		opts.OnUnauthorized = callbacks.OnUnauthorized
 	}
 
 	// Merge persistent profile headers with request-specific headers so
-	// request-specific values replace matching profile defaults. Query params
-	// keep append semantics because repeated query keys are often intentional.
+	// request-specific values replace matching profile defaults. Global headers
+	// are the lowest-precedence base (a profile header overrides a global one).
+	// Query params keep append semantics because repeated keys are intentional.
 	if match.profile != nil {
-		opts.Headers, err = mergeHeaderOptions(match.profile.Headers, opts.Headers)
+		headerBase := match.profile.Headers
+		if c.cfg != nil && len(c.cfg.Headers) > 0 {
+			headerBase = append(append([]string(nil), c.cfg.Headers...), match.profile.Headers...)
+		}
+		opts.Headers, err = mergeHeaderOptions(headerBase, opts.Headers)
 		if err != nil {
 			return rawURL, match.apiName, opts, err
 		}

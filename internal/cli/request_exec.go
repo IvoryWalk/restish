@@ -55,6 +55,16 @@ func (c *CLI) prepareRequest(
 	if err != nil {
 		return nil, err
 	}
+	// Bare URLs (no registered API match) skip applyAPIProfile's header merge,
+	// so apply global headers here. Registered APIs already merged them with
+	// profile headers inside applyAPIProfile.
+	if apiName == "" && c.cfg != nil && len(c.cfg.Headers) > 0 {
+		merged, err := mergeHeaderOptions(c.cfg.Headers, opts.Headers)
+		if err != nil {
+			return nil, err
+		}
+		opts.Headers = merged
+	}
 	if apiName == "" && explicitAPIName != "" {
 		if c.cfg == nil || c.cfg.APIs == nil || c.cfg.APIs[explicitAPIName] == nil {
 			return nil, fmt.Errorf("API %q is not configured", explicitAPIName)

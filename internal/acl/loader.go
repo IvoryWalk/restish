@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -396,6 +397,65 @@ func (l *Loader) fetchPolicy(ctx context.Context) (*Policy, time.Time, error) {
 	return p, expiresAt, nil
 }
 
+// signerInput is the JSON document passed to the signer command on stdin.
+type signerInput struct {
+	Method   string            `json:"method"`
+	URL      string            `json:"url"`
+	Path     string            `json:"path"`
+	Headers  map[string]string `json:"headers"`
+	Body     string            `json:"body"`
+	Identity string            `json:"identity"`
+}
+
+// signerOutput is the JSON document read from the signer command on stdout.
+// A nil header value removes that header from the outgoing request.
+type signerOutput struct {
+	Headers map[string]*string `json:"headers"`
+}
+
+// runSigner invokes the configured external command to compute dynamic headers.
+// It returns a map of header name to value; a nil value means "delete this
+// header". Errors are returned to the caller so fail-open/fail-closed can be
+// decided by the visibility/enforcement policy.
+func (l *Loader) runSigner(ctx context.Context, in signerInput) (map[string]*string, error) {
+	sc := l.cfg.Signer
+	if strings.TrimSpace(sc.Command) == "" {
+		return nil, nil
+	}
+	input, err := json.Marshal(in)
+	if err != nil {
+		return nil, fmt.Errorf("signer: marshal input: %w", err)
+	}
+	signerCtx := ctx
+	if d := durationOrDefault(sc.Timeout, 2*time.Second); d > 0 {
+		var cancel context.CancelFunc
+		signerCtx, cancel = context.WithTimeout(ctx, d)
+		defer cancel()
+	}
+	cmd := exec.CommandContext(signerCtx, sc.Command, sc.Args...)
+	cmd.Stdin = bytes.NewReader(input)
+	// Inherit the process environment so the signer can read AK/SK from env.
+	cmd.Env = os.Environ()
+	for k, v := range sc.Env {
+		ev, err := Expand(v, l.lookup, in.Identity, l.cfg.MissingEnv)
+		if err != nil {
+			return nil, fmt.Errorf("signer env %q: %w", k, err)
+		}
+		cmd.Env = append(cmd.Env, k+"="+ev)
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("signer command %q: %w (%s)", sc.Command, err, strings.TrimSpace(stderr.String()))
+	}
+	var out signerOutput
+	if err := json.Unmarshal(stdout.Bytes(), &out); err != nil {
+		return nil, fmt.Errorf("signer: decode output %q: %w", strings.TrimSpace(stdout.String()), err)
+	}
+	return out.Headers, nil
+}
+
 // doRequest builds and executes one ACL endpoint request, interpolating env
 // placeholders, and decodes the JSON response into out.
 func (l *Loader) doRequest(ctx context.Context, reqCfg config.ACLRequestConfig, identity string, out any, defaultTTL time.Duration) (time.Time, error) {
@@ -422,7 +482,15 @@ func (l *Loader) doRequest(ctx context.Context, reqCfg config.ACLRequestConfig, 
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}
+	// Common headers first, endpoint headers override by name.
+	allHeaders := make(map[string]string, len(l.cfg.Headers)+len(reqCfg.Headers))
+	for k, v := range l.cfg.Headers {
+		allHeaders[k] = v
+	}
 	for k, v := range reqCfg.Headers {
+		allHeaders[k] = v
+	}
+	for k, v := range allHeaders {
 		ev, err := Expand(v, l.lookup, identity, l.cfg.MissingEnv)
 		if err != nil {
 			return time.Time{}, err
@@ -444,6 +512,37 @@ func (l *Loader) doRequest(ctx context.Context, reqCfg config.ACLRequestConfig, 
 		q.Set(k, ev)
 	}
 	req.URL.RawQuery = q.Encode()
+
+	// Dynamic signer runs after all static headers/query are in place so it can
+	// sign the exact outgoing request. It overrides common and endpoint headers.
+	if strings.TrimSpace(l.cfg.Signer.Command) != "" {
+		hdr := make(map[string]string, len(req.Header))
+		for k := range req.Header {
+			hdr[k] = req.Header.Get(k)
+		}
+		bodyStr := ""
+		if bodyBytes != nil {
+			bodyStr = string(bodyBytes)
+		}
+		updates, err := l.runSigner(ctx, signerInput{
+			Method:   method,
+			URL:      req.URL.String(),
+			Path:     req.URL.Path,
+			Headers:  hdr,
+			Body:     bodyStr,
+			Identity: identity,
+		})
+		if err != nil {
+			return time.Time{}, err
+		}
+		for k, v := range updates {
+			if v == nil {
+				req.Header.Del(k)
+			} else {
+				req.Header.Set(k, *v)
+			}
+		}
+	}
 
 	resp, err := l.client.Do(req)
 	if err != nil {

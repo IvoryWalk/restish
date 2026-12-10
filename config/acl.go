@@ -33,6 +33,18 @@ type ACLConfig struct {
 	// whose resolved value is empty.
 	OmitEmpty *bool `json:"omit_empty,omitempty"`
 
+	// Headers holds common headers applied to BOTH the identity→role and the
+	// role→perms RPC (including all profiles). Values support ${VAR}
+	// interpolation. Endpoint-specific headers override a common header of the
+	// same name; a dynamic signer overrides both.
+	Headers map[string]string `json:"headers,omitempty"`
+
+	// Signer optionally invokes an external command before each ACL request to
+	// compute dynamic headers such as X-Timestamp and X-Signature. It is
+	// invoked once per outgoing request (after cache misses), with the request
+	// context on stdin; the command returns a JSON object of headers on stdout.
+	Signer ACLSignerConfig `json:"signer,omitempty"`
+
 	// Request describes the per-user roles RPC (lightweight, per invocation).
 	Request ACLRequestConfig `json:"request,omitempty"`
 
@@ -58,6 +70,28 @@ type ACLConfig struct {
 
 	// Management controls management-command authorization.
 	Management ACLManagementConfig `json:"management,omitempty"`
+}
+
+// ACLSignerConfig describes an external command invoked before an ACL request
+// to compute dynamic headers (e.g. a timestamp plus an HMAC signature).
+//
+// The command is executed with the request context as JSON on stdin:
+//
+//	{"method":"GET","url":"https://...","path":"/v1/user/roles",
+//	 "headers":{"X-AK":"..."},"body":"","identity":"u-123"}
+//
+// It must write a JSON object on stdout whose "headers" map contains the
+// header name/value pairs to set on the outgoing request:
+//
+//	{"headers":{"X-Timestamp":"1796...","X-Signature":"<base64>"}}
+//
+// A header key with a null value removes that header. Extra environment
+// variables can be supplied via Env (values support ${VAR} interpolation).
+type ACLSignerConfig struct {
+	Command string            `json:"command,omitempty"`
+	Args    []string          `json:"args,omitempty"`
+	Env     map[string]string `json:"env,omitempty"`
+	Timeout string            `json:"timeout,omitempty"`
 }
 
 // ACLRequestConfig describes the HTTP request used to fetch a user's visibility.
@@ -221,6 +255,11 @@ func ValidateACL(acl *ACLConfig) error {
 	}
 	if err := validateACLDuration("acl.request.timeout", acl.Request.Timeout); err != nil {
 		return err
+	}
+	if acl.Signer.Command != "" {
+		if err := validateACLDuration("acl.signer.timeout", acl.Signer.Timeout); err != nil {
+			return err
+		}
 	}
 	for _, d := range []struct {
 		name string

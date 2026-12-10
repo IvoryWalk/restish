@@ -22,6 +22,12 @@ import (
 
 // Config is the top-level configuration for Restish, loaded from restish.json.
 type Config struct {
+	// Headers holds global persistent headers in "Name: Value" format applied
+	// to every outgoing request and to spec_url discovery. Profile headers
+	// override a global header of the same name; explicit -H/RSH_HEADER
+	// override both. Values are static (no ${VAR} interpolation).
+	Headers []string `json:"headers,omitempty"`
+
 	// APIs is a map of short API name to per-API configuration.
 	APIs map[string]*APIConfig `json:"apis,omitempty"`
 
