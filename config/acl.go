@@ -88,10 +88,39 @@ type ACLConfig struct {
 // A header key with a null value removes that header. Extra environment
 // variables can be supplied via Env (values support ${VAR} interpolation).
 type ACLSignerConfig struct {
+	// Algorithm selects a built-in signer so no external script is required.
+	// Supported value: "aksk-zeta" — reproduces Spec Gateway AkSkVerifier.sign:
+	//   canonical = AK + "\n" + <unix millis>
+	//   signature = Base64(HMAC-SHA256(SK, canonical))
+	// injected as X-AK / X-Timestamp / X-Signature. AK/SK are read from the
+	// process environment. When empty, the external Command below is used if
+	// set; when both are empty, no dynamic signing is performed.
+	Algorithm string `json:"algorithm,omitempty"`
+	// AKEnv / SKEnv name the environment variables holding the access key and
+	// secret key for built-in signers. Defaults: AK / SK.
+	AKEnv string `json:"ak_env,omitempty"`
+	SKEnv string `json:"sk_env,omitempty"`
+
 	Command string            `json:"command,omitempty"`
 	Args    []string          `json:"args,omitempty"`
 	Env     map[string]string `json:"env,omitempty"`
 	Timeout string            `json:"timeout,omitempty"`
+}
+
+// AKEnvName returns the environment variable name holding the access key.
+func (s ACLSignerConfig) AKEnvName() string {
+	if strings.TrimSpace(s.AKEnv) != "" {
+		return s.AKEnv
+	}
+	return "AK"
+}
+
+// SKEnvName returns the environment variable name holding the secret key.
+func (s ACLSignerConfig) SKEnvName() string {
+	if strings.TrimSpace(s.SKEnv) != "" {
+		return s.SKEnv
+	}
+	return "SK"
 }
 
 // ACLRequestConfig describes the HTTP request used to fetch a user's visibility.
@@ -255,6 +284,11 @@ func ValidateACL(acl *ACLConfig) error {
 	}
 	if err := validateACLDuration("acl.request.timeout", acl.Request.Timeout); err != nil {
 		return err
+	}
+	if alg := strings.TrimSpace(acl.Signer.Algorithm); alg != "" {
+		if alg != "aksk-zeta" {
+			return fmt.Errorf("acl.signer.algorithm must be %q, got %q", "aksk-zeta", alg)
+		}
 	}
 	if acl.Signer.Command != "" {
 		if err := validateACLDuration("acl.signer.timeout", acl.Signer.Timeout); err != nil {

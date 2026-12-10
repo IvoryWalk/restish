@@ -515,7 +515,10 @@ func (l *Loader) doRequest(ctx context.Context, reqCfg config.ACLRequestConfig, 
 
 	// Dynamic signer runs after all static headers/query are in place so it can
 	// sign the exact outgoing request. It overrides common and endpoint headers.
-	if strings.TrimSpace(l.cfg.Signer.Command) != "" {
+	// A built-in algorithm (e.g. "aksk-zeta") takes precedence over an external
+	// command, so the signature algorithm ships inside the binary and needs no
+	// sidecar script in the sandbox.
+	if strings.TrimSpace(l.cfg.Signer.Algorithm) != "" || strings.TrimSpace(l.cfg.Signer.Command) != "" {
 		hdr := make(map[string]string, len(req.Header))
 		for k := range req.Header {
 			hdr[k] = req.Header.Get(k)
@@ -524,14 +527,21 @@ func (l *Loader) doRequest(ctx context.Context, reqCfg config.ACLRequestConfig, 
 		if bodyBytes != nil {
 			bodyStr = string(bodyBytes)
 		}
-		updates, err := l.runSigner(ctx, signerInput{
+		in := signerInput{
 			Method:   method,
 			URL:      req.URL.String(),
 			Path:     req.URL.Path,
 			Headers:  hdr,
 			Body:     bodyStr,
 			Identity: identity,
-		})
+		}
+		var updates map[string]*string
+		var err error
+		if strings.TrimSpace(l.cfg.Signer.Algorithm) != "" {
+			updates, err = l.runBuiltinSigner(in)
+		} else {
+			updates, err = l.runSigner(ctx, in)
+		}
 		if err != nil {
 			return time.Time{}, err
 		}
