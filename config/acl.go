@@ -89,15 +89,51 @@ type ACLConfig struct {
 // variables can be supplied via Env (values support ${VAR} interpolation).
 type ACLSignerConfig struct {
 	// Algorithm selects a built-in signer so no external script is required.
-	// Supported value: "aksk-zeta" — reproduces Spec Gateway AkSkVerifier.sign:
-	//   canonical = AK + "\n" + <unix millis>
-	//   signature = Base64(HMAC-SHA256(SK, canonical))
-	// injected as X-AK / X-Timestamp / X-Signature. AK/SK are read from the
-	// process environment. When empty, the external Command below is used if
-	// set; when both are empty, no dynamic signing is performed.
+	// Two forms:
+	//   preset  : "aksk-zeta" reproduces Spec Gateway AkSkVerifier.sign
+	//             (canonical = AK+"\n"+<millis>, Base64(HMAC-SHA256(SK,...))).
+	//   generic : an HMAC algorithm name — "hmac-sha256" (default when the
+	//             Algorithm is set but not a preset), "hmac-sha1", "hmac-sha512".
+	// Canonical/Inputs/Output below fully describe a generic signer; the preset
+	// merely supplies defaults for those fields.
+	// When empty, the external Command below is used if set; when both are
+	// empty, no dynamic signing is performed.
 	Algorithm string `json:"algorithm,omitempty"`
-	// AKEnv / SKEnv name the environment variables holding the access key and
-	// secret key for built-in signers. Defaults: AK / SK.
+
+	// Encoding of the signature bytes: "base64" (default), "base64url", "hex".
+	Encoding string `json:"encoding,omitempty"`
+
+	// Timestamp controls the generated timestamp value used by ${timestamp}.
+	Timestamp ACLSignerTimestampConfig `json:"timestamp,omitempty"`
+
+	// Canonical is the string template that gets signed. Placeholders are
+	// resolved from Inputs then from built-ins: ${ak} ${timestamp} ${body}
+	// ${path} ${identity} ${nonce}. When empty, a preset-appropriate default
+	// is used (aksk-zeta: "${ak}\n${timestamp}").
+	Canonical string `json:"canonical,omitempty"`
+
+	// Inputs maps placeholder names (without ${}) to a value source. Sources:
+	//   {"env":"NAME"}     read environment variable NAME (supports ${VAR})
+	//   {"builtin":"now"}  generated timestamp (millis or secs per Timestamp.Unit)
+	//   {"builtin":"nonce"}random nonce string
+	//   {"literal":"text"} static value (supports ${VAR} interpolation)
+	// Built-ins ak/timestamp/body/path/identity/nonce are available even when
+	// not listed here; listing them overrides the built-in value.
+	Inputs map[string]ACLSignerValueSource `json:"inputs,omitempty"`
+
+	// Secret is the HMAC key source (same shape as an input). Defaults to
+	// {"env": SKEnv} for compatibility.
+	Secret ACLSignerValueSource `json:"secret,omitempty"`
+
+	// Output maps logical names to the header name they are injected as.
+	// Logical names: ak, timestamp, signature, and any custom input name.
+	// Defaults (aksk-zeta): ak→X-AK, timestamp→X-Timestamp,
+	// signature→X-Signature. A mapping to "" suppresses that header.
+	Output map[string]string `json:"output,omitempty"`
+
+	// AKEnv / SKEnv name the environment variables for the legacy preset.
+	// Defaults: AK / SK. Kept for backward compatibility; in generic mode
+	// prefer Inputs/Secret.
 	AKEnv string `json:"ak_env,omitempty"`
 	SKEnv string `json:"sk_env,omitempty"`
 
@@ -105,6 +141,20 @@ type ACLSignerConfig struct {
 	Args    []string          `json:"args,omitempty"`
 	Env     map[string]string `json:"env,omitempty"`
 	Timeout string            `json:"timeout,omitempty"`
+}
+
+// ACLSignerTimestampConfig controls the ${timestamp} built-in.
+type ACLSignerTimestampConfig struct {
+	// Unit is "ms" (Unix milliseconds, default) or "s" (Unix seconds).
+	Unit string `json:"unit,omitempty"`
+}
+
+// ACLSignerValueSource describes where one signing placeholder gets its value.
+// Exactly one of Env, Builtin or Literal should be set.
+type ACLSignerValueSource struct {
+	Env     string `json:"env,omitempty"`
+	Builtin string `json:"builtin,omitempty"`
+	Literal string `json:"literal,omitempty"`
 }
 
 // AKEnvName returns the environment variable name holding the access key.
@@ -121,6 +171,11 @@ func (s ACLSignerConfig) SKEnvName() string {
 		return s.SKEnv
 	}
 	return "SK"
+}
+
+// IsPreset reports whether the legacy aksk-zeta shortcut is selected.
+func (s ACLSignerConfig) IsPreset() bool {
+	return strings.EqualFold(strings.TrimSpace(s.Algorithm), "aksk-zeta")
 }
 
 // ACLRequestConfig describes the HTTP request used to fetch a user's visibility.
@@ -286,8 +341,20 @@ func ValidateACL(acl *ACLConfig) error {
 		return err
 	}
 	if alg := strings.TrimSpace(acl.Signer.Algorithm); alg != "" {
-		if alg != "aksk-zeta" {
-			return fmt.Errorf("acl.signer.algorithm must be %q, got %q", "aksk-zeta", alg)
+		if !aclSignerAlgorithmValid(alg) {
+			return fmt.Errorf("acl.signer.algorithm must be %q or one of hmac-sha256/hmac-sha1/hmac-sha512, got %q", "aksk-zeta", alg)
+		}
+	}
+	if enc := strings.TrimSpace(acl.Signer.Encoding); enc != "" {
+		switch strings.ToLower(enc) {
+		case "base64", "base64url", "hex":
+		default:
+			return fmt.Errorf("acl.signer.encoding must be base64/base64url/hex, got %q", enc)
+		}
+	}
+	if unit := strings.TrimSpace(acl.Signer.Timestamp.Unit); unit != "" {
+		if unit != "s" && unit != "ms" {
+			return fmt.Errorf("acl.signer.timestamp.unit must be %q or %q, got %q", "s", "ms", unit)
 		}
 	}
 	if acl.Signer.Command != "" {
@@ -384,6 +451,16 @@ func validateACLDuration(name, raw string) error {
 		return fmt.Errorf("%s: %w", name, err)
 	}
 	return nil
+}
+
+// aclSignerAlgorithmValid accepts the legacy preset name or a generic HMAC
+// algorithm name.
+func aclSignerAlgorithmValid(alg string) bool {
+	switch strings.ToLower(alg) {
+	case "aksk-zeta", "hmac-sha256", "hmac-sha1", "hmac-sha512":
+		return true
+	}
+	return false
 }
 
 // parseACLDuration parses a duration string such as "30s", "5m", "2h" or
