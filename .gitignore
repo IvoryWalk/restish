@@ -40,3 +40,16 @@ dist/
 
 # Local JetBrains IDE config.
 .idea/
+
+# Go test/coverage artifacts.
+coverage.out
+coverage.html
+*.prof
+*.test
+
+# Local environment files (may contain secrets).
+.env
+.env.*
+
+# Editors.
+.vscode/
