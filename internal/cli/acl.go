@@ -2,9 +2,11 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -470,7 +472,67 @@ identity are listed; use --all for a full audit including hidden ones.`,
 	permsCmd.Flags().Bool("all", false, "Include operations hidden by ACL for a full audit")
 	permsCmd.Flags().String("match", "", "Filter by substring in command, operationId, path, or x-perm")
 	aclCmd.AddCommand(permsCmd)
+
+	refreshCmd := &cobra.Command{
+		Use:   "refresh [api...]",
+		Short: "Force-refresh the ACL roles/policy and spec x-perm caches",
+		Long: `Clear the cached ACL roles/policy resolution and re-fetch it, then
+re-fetch the cached OpenAPI spec (x-perm markers) for the given APIs
+(or all registered APIs when no names are given).
+
+This refreshes local caches only and does not change any configuration.
+Use it after the role→perm catalog or permission points change upstream,
+instead of waiting for the cache TTL.`,
+		Example: fmt.Sprintf(`  %s acl refresh
+  %s acl refresh customer-skill-hub
+  %s acl refresh --yes`, commandName, commandName, commandName),
+		RunE: c.runACLRefresh,
+	}
+	refreshCmd.Flags().Bool("allow-cross-origin-spec", false, "Allow safe Link-header spec discovery from another host for this refresh run")
+	refreshCmd.Flags().Bool("yes", false, "Accept safe api sync prompts without asking")
+	aclCmd.AddCommand(refreshCmd)
 	root.AddCommand(aclCmd)
+}
+
+// runACLRefresh force-clears the on-disk roles/policy cache, re-fetches the
+// resolution, and re-fetches the spec cache (x-perm) for the named APIs (or
+// every registered API). It never changes configuration.
+func (c *CLI) runACLRefresh(cmd *cobra.Command, args []string) error {
+	// ① 清除 roles/policy 磁盘缓存，强制重新拉取（角色→权限点）
+	cacheDir := c.aclCacheDir()
+	if cacheDir != "" {
+		_ = os.RemoveAll(filepath.Join(cacheDir, "acl", "subject"))
+		_ = os.RemoveAll(filepath.Join(cacheDir, "acl", "policy"))
+	}
+	profile := c.profileFromCmd(cmd)
+	c.initACL(cmd.Context(), profile)
+	if c.aclErr != nil {
+		return c.aclErr
+	}
+
+	// 先输出 roles/policy 刷新摘要（即便后续 spec 刷新失败也可见）
+	fmt.Fprintln(c.Stdout, "ACL roles/policy cache refreshed")
+	if c.aclRes != nil {
+		if c.aclRes.Policy != nil {
+			fmt.Fprintf(c.Stdout, "policy revision: %s\n", c.aclRes.Policy.Revision)
+		}
+		if c.aclRes.Subject != nil {
+			fmt.Fprintf(c.Stdout, "subject roles: %s\n", strings.Join(c.aclRes.Subject.Roles, ", "))
+		}
+	}
+
+	// 刷新 spec 缓存（x-perm）：复用 api sync 的 discover+cache 逻辑
+	names, err := c.aclPermsAPINames(args)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, name := range names {
+		if err := c.syncOneAPI(cmd, name, nil); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func (c *CLI) runACLStatus(cmd *cobra.Command) error {

@@ -37,3 +37,6 @@ site/.hugo_build.lock
 dist/
 /tmp/
 .tmp
+
+# Local JetBrains IDE config.
+.idea/

@@ -142,15 +142,9 @@ func (l *Loader) loadSubject(ctx context.Context, identity string) (*Subject, bo
 		return mem.s, false, nil
 	}
 	if l.cacheDir != "" {
-		if e, ok := l.loadSubjectDisk(key); ok {
-			if now.Before(e.expiresAt) {
-				l.storeSubjectMem(key, e)
-				return e.s, false, nil
-			}
-			if now.Before(e.expiresAt.Add(l.maxStale())) {
-				l.storeSubjectMem(key, e)
-				return e.s, true, nil
-			}
+		if e, ok := l.loadSubjectDisk(key); ok && now.Before(e.expiresAt) {
+			l.storeSubjectMem(key, e)
+			return e.s, false, nil
 		}
 	}
 
@@ -184,15 +178,9 @@ func (l *Loader) loadPolicy(ctx context.Context) (*Policy, bool, error) {
 		return l.policyMem.p, false, nil
 	}
 	if l.cacheDir != "" {
-		if e, ok := l.loadPolicyDisk(key); ok {
-			if now.Before(e.expiresAt) {
-				l.policyMem = e
-				return e.p, false, nil
-			}
-			if now.Before(e.expiresAt.Add(l.maxStale())) {
-				l.policyMem = e
-				return e.p, true, nil
-			}
+		if e, ok := l.loadPolicyDisk(key); ok && now.Before(e.expiresAt) {
+			l.policyMem = e
+			return e.p, false, nil
 		}
 	}
 
